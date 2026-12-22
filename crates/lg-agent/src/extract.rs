@@ -5,8 +5,8 @@ use std::io::Read;
 use std::path::Path;
 
 const TEXT_EXTENSIONS: &[&str] = &[
-    "txt", "log", "csv", "json", "xml", "md", "ini", "conf", "cfg", "yaml", "yml", "env", "pem",
-    "key", "sql", "toml", "properties", "rs", "py", "js", "ts", "go", "sh", "bat",
+    "txt", "log", "out", "csv", "json", "xml", "md", "ini", "conf", "cfg", "yaml", "yml", "env",
+    "pem", "key", "sql", "toml", "properties", "rs", "py", "js", "ts", "go", "sh", "bat",
 ];
 
 const TEXT_DOTFILES: &[&str] = &[".env", ".git-credentials", ".npmrc", ".pypirc"];
@@ -94,4 +94,40 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
     hex::encode(hasher.finalize())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn content(path: &str) -> ContentRef {
+        ContentRef {
+            path: Some(path.to_string()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn supports_text_extensions_including_out() {
+        assert!(TextFileExtractor::new(1024).supports(&content("/tmp/aa.txt")));
+        assert!(TextFileExtractor::new(1024).supports(&content("/tmp/aa.out")));
+        assert!(TextFileExtractor::new(1024).supports(&content("/home/a/.env")));
+        assert!(TextFileExtractor::new(1024).supports(&content("/tmp/aa.TXT")));
+        assert!(!TextFileExtractor::new(1024).supports(&content("/tmp/aa.bin")));
+    }
+
+    #[test]
+    fn supports_inline_text_and_text_mime() {
+        let inline = ContentRef {
+            inline_text: Some("hello".to_string()),
+            ..Default::default()
+        };
+        assert!(TextFileExtractor::new(1024).supports(&inline));
+
+        let mime = ContentRef {
+            mime: Some("text/plain".to_string()),
+            ..Default::default()
+        };
+        assert!(TextFileExtractor::new(1024).supports(&mime));
+    }
 }
