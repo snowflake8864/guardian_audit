@@ -83,6 +83,8 @@ pub struct ClassifierSection {
     pub model_version: String,
     /// Output labels in model output-index order.
     pub labels: Vec<String>,
+    /// Optional path to a newline-separated labels file (used when labels is empty).
+    pub labels_file: Option<String>,
     /// Labels treated as benign (case-insensitive); not emitted as detections.
     pub ignore_labels: Vec<String>,
     /// Fixed sequence length for tokenization/model input.
@@ -104,6 +106,7 @@ impl Default for ClassifierSection {
             model_id: "onnx-local".to_string(),
             model_version: "1".to_string(),
             labels: Vec::new(),
+            labels_file: None,
             ignore_labels: vec![
                 "BENIGN".to_string(),
                 "SAFE".to_string(),
@@ -204,9 +207,16 @@ impl AgentConfig {
                     "classifier.vocab_path is required when classifier is enabled".to_string(),
                 ));
             }
-            if classifier.labels.is_empty() {
+            let has_labels_file = classifier
+                .labels_file
+                .as_deref()
+                .map(str::trim)
+                .filter(|path| !path.is_empty())
+                .is_some();
+            if classifier.labels.is_empty() && !has_labels_file {
                 return Err(ConfigError::Invalid(
-                    "classifier.labels must not be empty when classifier is enabled".to_string(),
+                    "classifier.labels or classifier.labels_file is required when classifier is enabled"
+                        .to_string(),
                 ));
             }
             if classifier.labels.iter().any(|label| label.trim().is_empty()) {
@@ -214,16 +224,18 @@ impl AgentConfig {
                     "classifier.labels must not contain empty entries".to_string(),
                 ));
             }
-            let all_ignored = classifier.labels.iter().all(|label| {
-                classifier
-                    .ignore_labels
-                    .iter()
-                    .any(|ignored| label.trim().eq_ignore_ascii_case(ignored.trim()))
-            });
-            if all_ignored {
-                return Err(ConfigError::Invalid(
-                    "classifier.ignore_labels must not ignore every configured label".to_string(),
-                ));
+            if !classifier.labels.is_empty() {
+                let all_ignored = classifier.labels.iter().all(|label| {
+                    classifier
+                        .ignore_labels
+                        .iter()
+                        .any(|ignored| label.trim().eq_ignore_ascii_case(ignored.trim()))
+                });
+                if all_ignored {
+                    return Err(ConfigError::Invalid(
+                        "classifier.ignore_labels must not ignore every configured label".to_string(),
+                    ));
+                }
             }
         }
         Ok(())

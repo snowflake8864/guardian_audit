@@ -1,9 +1,10 @@
 //! Local ONNX text classifier backed by pure-Rust `tract-onnx`.
 //!
-//! The model is configurable: any BERT/WordPiece-style sequence
-//! classification ONNX model with `input_ids` (optional
-//! `attention_mask` / `token_type_ids`) and a `[batch, num_labels]` logits
-//! output can be used. Labels are ordered to match the model output.
+//! Supports BERT/WordPiece-style ONNX models with `input_ids` (optional
+//! `attention_mask` / `token_type_ids`) and either:
+//! - sequence classification output `[batch, num_labels]`, or
+//! - token classification output `[batch, seq, num_labels]` (BIO/BIOES tags).
+//! Labels are ordered to match the model output.
 
 use lg_core::{
     ContentClassifier, CoreError, CoreResult, Detection, Event, Evidence, ExtractedContent, Hash,
@@ -91,6 +92,7 @@ pub struct TokenizedInput {
 #[derive(Debug, Clone)]
 pub struct WordPieceTokenizer {
     vocab: HashMap<String, i64>,
+    id_to_token: HashMap<i64, String>,
     cls_id: i64,
     sep_id: i64,
     pad_id: i64,
@@ -132,8 +134,13 @@ impl WordPieceTokenizer {
             .or_else(|| vocab.get("<pad>"))
             .copied()
             .unwrap_or(0);
+        let mut id_to_token = HashMap::new();
+        for (token, id) in &vocab {
+            id_to_token.entry(*id).or_insert_with(|| token.clone());
+        }
         Ok(Self {
             vocab,
+            id_to_token,
             cls_id,
             sep_id,
             pad_id,
@@ -169,6 +176,20 @@ impl WordPieceTokenizer {
             attention_mask,
             token_type_ids,
         }
+    }
+
+    /// Token piece texts aligned to input positions; empty for CLS/SEP/PAD.
+    pub fn token_pieces(&self, ids: &[i64], attention_mask: &[i64]) -> Vec<String> {
+        ids.iter()
+            .zip(attention_mask.iter())
+            .map(|(&id, &mask)| {
+                if mask == 0 || id == self.cls_id || id == self.sep_id || id == self.pad_id {
+                    String::new()
+                } else {
+                    self.id_to_token.get(&id).cloned().unwrap_or_default()
+                }
+            })
+            .collect()
     }
 
     fn wordpiece_ids(&self, token: &str) -> Vec<i64> {
@@ -284,7 +305,24 @@ impl OnnxClassifier {
 
         let mut model = tract_onnx::onnx()
             .model_for_path(&config.model_path)
-            .map_err(|error| format!("load ONNX model {}: {}", config.model_path.display(), error))?;
+            .map_err(|error| format!("load ONNX model {}: {:?}", config.model_path.display(), error))?;
+
+        // Many HF exports mix symbolic dims (batch/seq) with hard-coded 1/seq
+        // dimensions. Bind common symbol names to the concrete shape we feed.
+        let mut subs: HashMap<tract_onnx::prelude::Symbol, tract_onnx::prelude::TDim> = HashMap::new();
+        for (name, value) in [
+            ("batch", 1i64),
+            ("batch_size", 1i64),
+            ("seq", config.max_seq_len as i64),
+            ("seq_len", config.max_seq_len as i64),
+            ("sequence", config.max_seq_len as i64),
+            ("sequence_length", config.max_seq_len as i64),
+        ] {
+            subs.insert(model.sym(name), tract_onnx::prelude::TDim::Val(value));
+        }
+        model
+            .set_symbols(&subs)
+            .map_err(|error| format!("bind ONNX shape symbols: {:?}", error))?;
 
         let input_names: Vec<String> = {
             let outlets = model
@@ -312,13 +350,12 @@ impl OnnxClassifier {
             if !seen_kinds.insert(kind) {
                 return Err(format!("duplicate ONNX model input '{}'", name));
             }
-            let fact = InferenceFact::dt_shape(
-                DatumType::I64,
-                tvec![1usize, config.max_seq_len],
-            );
-            model = model
-                .with_input_fact(index, fact)
-                .map_err(|error| format!("set input fact for '{}': {}", name, error))?;
+            // Keep the model's declared input facts (symbolic batch/seq) and
+            // feed concrete [1, max_seq_len] tensors at runtime. Forcing a
+            // closed concrete fact here breaks some exported graphs whose
+            // internal Shape/Gather nodes still carry the original symbols.
+            let _ = index;
+            let _ = &mut model;
             input_kinds.push(kind);
         }
         if !seen_kinds.contains(&InputKind::InputIds) {
@@ -330,7 +367,7 @@ impl OnnxClassifier {
 
         let runnable = model
             .into_optimized()
-            .map_err(|error| format!("optimize ONNX model: {}", error))?
+            .map_err(|error| format!("optimize ONNX model: {:?}", error))?
             .into_runnable()
             .map_err(|error| format!("build runnable ONNX model: {}", error))?;
 
@@ -386,7 +423,38 @@ impl ContentClassifier for OnnxClassifier {
         let output = outputs
             .first()
             .ok_or_else(|| CoreError::Analysis("onnx model returned no outputs".to_string()))?;
-        let logits = extract_logits(output)?;
+        let (logits, shape) = extract_logits(output)?;
+        let model_version = self.info.version_tag();
+
+        // Token classification output: [1, seq_len, num_labels].
+        if shape.len() == 3 {
+            let seq_len = shape[1];
+            let num_labels = shape[2];
+            if num_labels != self.labels.len() {
+                return Err(CoreError::Analysis(format!(
+                    "onnx token classifier output has {} labels but {} labels are configured",
+                    num_labels,
+                    self.labels.len()
+                )));
+            }
+            let total = seq_len.saturating_mul(num_labels);
+            if logits.len() < total || total == 0 {
+                return Err(CoreError::Analysis(format!(
+                    "onnx token classifier output shape {:?} does not match {} values",
+                    shape,
+                    logits.len()
+                )));
+            }
+            return Ok(self.decode_token_logits(
+                &encoded,
+                &logits[..total],
+                seq_len,
+                num_labels,
+                &model_version,
+            ));
+        }
+
+        // Sequence classification output: [1, num_labels] (or flat logits).
         if logits.len() != self.labels.len() {
             return Err(CoreError::Analysis(format!(
                 "onnx model output has {} values but {} labels are configured",
@@ -396,7 +464,6 @@ impl ContentClassifier for OnnxClassifier {
         }
         let probabilities = softmax(&logits);
         let fingerprint = content_fingerprint(content);
-        let model_version = self.info.version_tag();
 
         let mut detections = Vec::new();
         for (index, label) in self.labels.iter().enumerate() {
@@ -426,12 +493,208 @@ impl ContentClassifier for OnnxClassifier {
     }
 }
 
-fn extract_logits(output: &TValue) -> CoreResult<Vec<f32>> {
+struct SpanAcc {
+    base: String,
+    raw_label: String,
+    prob_sum: f32,
+    count: u32,
+    text: String,
+}
+
+impl OnnxClassifier {
+    fn decode_token_logits(
+        &self,
+        encoded: &TokenizedInput,
+        logits: &[f32],
+        seq_len: usize,
+        num_labels: usize,
+        model_version: &str,
+    ) -> Vec<Detection> {
+        let pieces = self
+            .tokenizer
+            .token_pieces(&encoded.input_ids, &encoded.attention_mask);
+        let positions = seq_len.min(pieces.len());
+        let mut detections = Vec::new();
+        let mut seen: HashSet<(String, String)> = HashSet::new();
+        let mut current: Option<SpanAcc> = None;
+
+        for pos in 0..positions {
+            let start = pos * num_labels;
+            let probs = softmax(&logits[start..start + num_labels]);
+            let mut best_idx = 0usize;
+            let mut best_prob = 0.0f32;
+            for (idx, prob) in probs.iter().copied().enumerate() {
+                if prob > best_prob {
+                    best_prob = prob;
+                    best_idx = idx;
+                }
+            }
+            let piece = pieces[pos].as_str();
+            if piece.is_empty() {
+                flush_span(&mut current, &mut detections, &mut seen, model_version);
+                continue;
+            }
+            let raw_label = self.labels[best_idx].trim();
+            let ignored = best_prob < self.confidence_threshold
+                || raw_label.eq_ignore_ascii_case("O")
+                || OnnxClassifierConfig::is_ignored_label(raw_label, &self.ignore_labels);
+            if ignored {
+                flush_span(&mut current, &mut detections, &mut seen, model_version);
+                continue;
+            }
+            let (prefix, base) = parse_entity_tag(raw_label);
+            if base.is_empty() {
+                flush_span(&mut current, &mut detections, &mut seen, model_version);
+                continue;
+            }
+            let prefix_upper = prefix.to_ascii_uppercase();
+            let same_base = current
+                .as_ref()
+                .map(|span| span.base.eq_ignore_ascii_case(base))
+                .unwrap_or(false);
+            let continues = same_base && matches!(prefix_upper.as_str(), "I" | "E" | "");
+            if !continues {
+                flush_span(&mut current, &mut detections, &mut seen, model_version);
+                current = Some(SpanAcc {
+                    base: base.to_string(),
+                    raw_label: raw_label.to_string(),
+                    prob_sum: best_prob,
+                    count: 1,
+                    text: String::new(),
+                });
+            } else if let Some(span) = current.as_mut() {
+                span.prob_sum += best_prob;
+                span.count += 1;
+                span.raw_label = raw_label.to_string();
+            }
+            if let Some(span) = current.as_mut() {
+                append_piece(&mut span.text, piece);
+            }
+            if matches!(prefix_upper.as_str(), "E" | "S") {
+                flush_span(&mut current, &mut detections, &mut seen, model_version);
+            }
+        }
+        flush_span(&mut current, &mut detections, &mut seen, model_version);
+        detections
+    }
+}
+
+fn parse_entity_tag(label: &str) -> (&str, &str) {
+    if let Some((prefix, base)) = label.split_once('-') {
+        if prefix.len() == 1 && prefix.chars().all(|c| c.is_ascii_alphabetic()) {
+            return (prefix, base);
+        }
+    }
+    ("", label)
+}
+
+fn append_piece(text: &mut String, piece: &str) {
+    if let Some(stripped) = piece.strip_prefix("##") {
+        text.push_str(stripped);
+        return;
+    }
+    if let Some(stripped) = piece.strip_prefix('▁') {
+        if !text.is_empty() {
+            text.push(' ');
+        }
+        text.push_str(stripped);
+        return;
+    }
+    if let Some(prev) = text.chars().last() {
+        if prev.is_ascii_alphanumeric()
+            && piece
+                .chars()
+                .next()
+                .map(|c| c.is_ascii_alphanumeric())
+                .unwrap_or(false)
+        {
+            text.push(' ');
+        }
+    }
+    text.push_str(piece);
+}
+
+fn normalize_entity_class(base: &str) -> String {
+    let upper = base
+        .trim()
+        .replace([' ', '-'], "_")
+        .to_ascii_uppercase();
+    match upper.as_str() {
+        "CREDIT_CARD" | "CREDIT_DEBIT_CARD" | "BANK_CARD" => "BANK_CARD".to_string(),
+        "EMAIL_ADDRESS" | "EMAIL" => "EMAIL".to_string(),
+        "PHONE_NUMBER" | "PHONE" => "PHONE_NUMBER".to_string(),
+        _ => upper,
+    }
+}
+
+fn mask_span(value: &str) -> String {
+    let chars: Vec<char> = value.chars().collect();
+    if chars.len() <= 4 {
+        return "*".repeat(chars.len().max(1));
+    }
+    let mut out = "*".repeat(chars.len() - 4);
+    out.extend(&chars[chars.len() - 4..]);
+    out
+}
+
+fn span_fingerprint(class_name: &str, text: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"leakguard:onnx:span:v1:");
+    hasher.update(class_name.as_bytes());
+    hasher.update(b":");
+    hasher.update(text.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+fn flush_span(
+    current: &mut Option<SpanAcc>,
+    detections: &mut Vec<Detection>,
+    seen: &mut HashSet<(String, String)>,
+    model_version: &str,
+) {
+    let Some(span) = current.take() else {
+        return;
+    };
+    if span.count == 0 {
+        return;
+    }
+    let text = span.text.trim();
+    let class_name = normalize_entity_class(&span.base);
+    let fingerprint = span_fingerprint(&class_name, text);
+    if !seen.insert((class_name.clone(), fingerprint.clone())) {
+        return;
+    }
+    let confidence = (span.prob_sum / span.count as f32).clamp(0.0, 1.0);
+    detections.push(Detection {
+        data_types: vec![class_name.clone().into()],
+        label: SensitivityLabel::Confidential,
+        confidence,
+        masked_value: if text.is_empty() {
+            "<model>".to_string()
+        } else {
+            mask_span(text)
+        },
+        fingerprint: Hash::from(fingerprint),
+        evidence: vec![Evidence {
+            rule_id: format!("onnx:{}", class_name.to_ascii_lowercase()),
+            detail: format!(
+                "label={} probability={:.4} tokens={}",
+                span.raw_label, confidence, span.count
+            ),
+            span: None,
+            model_version: Some(model_version.to_string()),
+        }],
+    });
+}
+
+fn extract_logits(output: &TValue) -> CoreResult<(Vec<f32>, Vec<usize>)> {
     if let Ok(view) = output.to_plain_array_view::<f32>() {
-        return Ok(view.iter().copied().collect());
+        let shape = view.shape().to_vec();
+        return Ok((view.iter().copied().collect(), shape));
     }
     if let Ok(view) = output.to_plain_array_view::<f64>() {
-        return Ok(view.iter().map(|value| *value as f32).collect());
+        let shape = view.shape().to_vec();
+        return Ok((view.iter().map(|value| *value as f32).collect(), shape));
     }
     Err(CoreError::Analysis(format!(
         "onnx output is not f32/f64: {:?}",

@@ -438,6 +438,8 @@ async fn main() -> std::io::Result<()> {
     let (host_is_offline_tx, host_is_offline_rx) = mpsc::channel::<bool>(8);
 
     // LeakGuard DLP capture adapters: eBPF tap and driver (netlink/zcopy) tap.
+    #[cfg(feature = "ebpf")]
+    let mut dlp_bpf_ebpf: Option<Arc<ebpf_backend::EbpfBackend>> = None;
     let dlp_ebpf_adapter = Arc::new(lg_backend::legacy::LegacyEbpfAdapter::new());
     let dlp_driver_adapter = Arc::new(
         lg_backend::legacy::LegacyDriverAdapter::new()
@@ -536,8 +538,11 @@ async fn main() -> std::io::Result<()> {
                 dlp_ebpf_adapter.install_on_ebpf_backend(&ebpf);
 
                 // 独立 DLP BPF 采集器（不依赖 file_agent / 防篡改 / 防勒索）
-                if let Err(e) = dlp::setup_dlp_bpf_collector(&ebpf, "/opt/osec/bpf", &cfg.dlp) {
-                    log_warn!("[LeakGuard] 独立 DLP BPF 采集器启动失败（不影响其他功能）: {}", e);
+                match dlp::setup_dlp_bpf_collector(&ebpf, "/opt/osec/bpf", &cfg.dlp) {
+                    Ok(()) => dlp_bpf_ebpf = Some(ebpf.clone()),
+                    Err(e) => {
+                        log_warn!("[LeakGuard] 独立 DLP BPF 采集器启动失败（不影响其他功能）: {}", e);
+                    }
                 }
 
                 // 启动 eBPF 进程/文件事件 ring buffer reader（拦截/监控告警上报）
@@ -661,8 +666,11 @@ async fn main() -> std::io::Result<()> {
                                         // 后台扫描同样后移（与主 eBPF 分支一致）
                                         ebpf_scan = Some(ebpf.clone());
                                         dlp_ebpf_adapter.install_on_ebpf_backend(&ebpf);
-                                        if let Err(e) = dlp::setup_dlp_bpf_collector(&ebpf, "/opt/osec/bpf", &cfg.dlp) {
-                                            log_warn!("[LeakGuard] 独立 DLP BPF 采集器启动失败（不影响其他功能）: {}", e);
+                                        match dlp::setup_dlp_bpf_collector(&ebpf, "/opt/osec/bpf", &cfg.dlp) {
+                                            Ok(()) => dlp_bpf_ebpf = Some(ebpf.clone()),
+                                            Err(e) => {
+                                                log_warn!("[LeakGuard] 独立 DLP BPF 采集器启动失败（不影响其他功能）: {}", e);
+                                            }
                                         }
                                         ebpf.start_proc_event_reader();
                                         ebpf.start_file_event_reader();
@@ -1020,6 +1028,14 @@ async fn main() -> std::io::Result<()> {
             None
         }
     };
+
+    // 仅在 DLP 消费管线就绪后再启动独立 BPF reader，避免启动阶段积压大量文件事件。
+    #[cfg(feature = "ebpf")]
+    if let Some(ebpf) = dlp_bpf_ebpf.take() {
+        if dlp_runtime.is_some() {
+            ebpf.start_dlp_event_reader();
+        }
+    }
 
     // 读取系统组件开关
     let (sys_usb, sys_docker) = {

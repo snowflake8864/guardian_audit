@@ -334,6 +334,8 @@ pub struct DlpConfig {
     pub model_id: String,
     pub model_version: String,
     pub labels: Vec<String>,
+    /// Optional path to newline-separated labels file (when labels is empty).
+    pub labels_file: Option<String>,
     pub ignore_labels: Vec<String>,
     pub max_seq_len: usize,
     pub confidence_threshold: f32,
@@ -367,6 +369,7 @@ impl Default for DlpConfig {
             model_id: "onnx-local".to_string(),
             model_version: "1".to_string(),
             labels: Vec::new(),
+            labels_file: None,
             ignore_labels: vec![
                 "BENIGN".to_string(),
                 "SAFE".to_string(),
@@ -1131,6 +1134,9 @@ impl NetInfoConfig {
         if let Some(value) = ini.get("DLP", "LABELS") {
             config.dlp.labels = parse_ini_csv(&value);
         }
+        if let Some(value) = ini.get("DLP", "LABELS_FILE") {
+            config.dlp.labels_file = parse_ini_opt_string(&value);
+        }
         if let Some(value) = ini.get("DLP", "IGNORE_LABELS") {
             config.dlp.ignore_labels = parse_ini_csv(&value);
         }
@@ -1366,6 +1372,11 @@ impl NetInfoConfig {
         writeln!(file, "MODEL_ID={}", self.dlp.model_id)?;
         writeln!(file, "MODEL_VERSION={}", self.dlp.model_version)?;
         writeln!(file, "LABELS={}", self.dlp.labels.join(","))?;
+        writeln!(
+            file,
+            "LABELS_FILE={}",
+            self.dlp.labels_file.as_deref().unwrap_or("")
+        )?;
         writeln!(file, "IGNORE_LABELS={}", self.dlp.ignore_labels.join(","))?;
         writeln!(file, "MAX_SEQ_LEN={}", self.dlp.max_seq_len)?;
         writeln!(
@@ -1573,6 +1584,7 @@ LOWERCASE=0
         assert_eq!(config.dlp.mode, DlpMode::Observe);
         assert_eq!(config.dlp.audit_path.as_deref(), Some("/var/lib/leakguard/audit.jsonl"));
         assert!(config.dlp.watch_all);
+        assert!(config.dlp.labels_file.is_none());
         assert!(config.dlp.watch_dirs.is_empty());
         assert_eq!(config.dlp.exclude_dirs.len(), 6);
         assert_eq!(config.dlp.dedup_ttl_ms, 1000);
@@ -1589,6 +1601,7 @@ LOWERCASE=0
         config.dlp.max_seq_len = 128;
         config.dlp.confidence_threshold = 0.65;
         config.dlp.lowercase = false;
+        config.dlp.labels_file = Some("/opt/osec/models/labels.txt".to_string());
         config.dlp.watch_all = false;
         config.dlp.watch_dirs = vec!["/home".to_string(), "/data".to_string()];
         config.dlp.exclude_dirs = vec!["/proc".to_string(), "/sys".to_string()];
@@ -1623,6 +1636,7 @@ LOWERCASE=0
         assert_eq!(loaded.dlp.confidence_threshold, 0.65);
         assert!(!loaded.dlp.lowercase);
         assert!(!loaded.dlp.watch_all);
+        assert_eq!(loaded.dlp.labels_file.as_deref(), Some("/opt/osec/models/labels.txt"));
         assert_eq!(loaded.dlp.watch_dirs, vec!["/home", "/data"]);
         assert_eq!(loaded.dlp.exclude_dirs, vec!["/proc", "/sys"]);
         assert_eq!(loaded.dlp.dedup_ttl_ms, 2500);

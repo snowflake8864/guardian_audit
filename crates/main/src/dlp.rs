@@ -283,6 +283,7 @@ fn agent_config_from_dlp(dlp: &DlpConfig) -> Result<AgentConfig, String> {
             model_id: dlp.model_id.clone(),
             model_version: dlp.model_version.clone(),
             labels: dlp.labels.clone(),
+            labels_file: dlp.labels_file.clone(),
             ignore_labels: dlp.ignore_labels.clone(),
             max_seq_len: dlp.max_seq_len,
             confidence_threshold: dlp.confidence_threshold,
@@ -341,12 +342,48 @@ fn build_classifier(config: &AgentConfig) -> Result<Option<Box<dyn ContentClassi
         }
     };
 
+    let labels = if !section.labels.is_empty() {
+        section.labels.clone()
+    } else {
+        let Some(path) = section
+            .labels_file
+            .as_deref()
+            .map(str::trim)
+            .filter(|path| !path.is_empty())
+        else {
+            log_error!(
+                "[LeakGuard] classifier enabled but neither classifier.labels nor classifier.labels_file is configured"
+            );
+            return Ok(None);
+        };
+        match std::fs::read_to_string(path) {
+            Ok(raw) => raw
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty() && !line.starts_with('#'))
+                .map(str::to_string)
+                .collect::<Vec<_>>(),
+            Err(error) => {
+                log_error!(
+                    "[LeakGuard] failed to read classifier labels file {}: {}",
+                    path,
+                    error
+                );
+                return Ok(None);
+            }
+        }
+    };
+    if labels.is_empty() {
+        log_error!("[LeakGuard] classifier labels are empty; running deterministic rules only");
+        return Ok(None);
+    }
+
     let onnx_config = lg_ai::OnnxClassifierConfig {
         model_id: section.model_id.clone(),
         version: section.model_version.clone(),
         model_path,
         vocab_path,
-        labels: section.labels.clone(),
+        labels,
         ignore_labels: section.ignore_labels.clone(),
         max_seq_len: section.max_seq_len,
         confidence_threshold: section.confidence_threshold,
@@ -433,7 +470,6 @@ pub fn setup_dlp_bpf_collector(
     }
     ebpf.setup_dlp_collector(bpf_dir, &cfg, &watch_dirs, &exclude_dirs)
         .map_err(|e| e.to_string())?;
-    ebpf.start_dlp_event_reader();
     log_info!(
         "[LeakGuard] 独立 DLP BPF 采集器已启用 (watch_all={} watch_dirs={} exclude_dirs={} dedup_ttl_ms={})",
         dlp.watch_all,
@@ -705,6 +741,7 @@ ignore_labels = ["BENIGN"]
             model_id: "tiny-onnx".to_string(),
             model_version: "2".to_string(),
             labels: vec!["BENIGN".to_string(), "BANK_CARD".to_string()],
+            labels_file: None,
             ignore_labels: vec!["BENIGN".to_string()],
             max_seq_len: 64,
             confidence_threshold: 0.7,
@@ -723,6 +760,7 @@ ignore_labels = ["BENIGN"]
         assert_eq!(agent.classifier.model_id, "tiny-onnx");
         assert_eq!(agent.classifier.model_version, "2");
         assert_eq!(agent.classifier.labels, vec!["BENIGN", "BANK_CARD"]);
+        assert_eq!(agent.classifier.labels_file, None);
         assert_eq!(agent.classifier.ignore_labels, vec!["BENIGN"]);
         assert_eq!(agent.classifier.max_seq_len, 64);
         assert_eq!(agent.classifier.confidence_threshold, 0.7);
