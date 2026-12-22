@@ -1,0 +1,24 @@
+[package]
+name = "leakguard-agent"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "leakguard-agent"
+path = "src/main.rs"
+
+[dependencies]
+lg-core = { path = "../lg-core" }
+lg-detect = { path = "../lg-detect" }
+lg-policy = { path = "../lg-policy" }
+lg-audit = { path = "../lg-audit" }
+serde = { version = "1.0.228", features = ["derive"] }
+toml = "0.8.23"
+sha2 = "0.10.9"
+hex = "0.4.3"
+thiserror = "1.0.69"
+
+[dev-dependencies]
+lg-ai = { path = "../lg-ai" }
+serde_json = "1.0.149"
+tempfile = "3.26.0"

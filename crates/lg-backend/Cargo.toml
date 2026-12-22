@@ -1,0 +1,21 @@
+[package]
+name = "lg-backend"
+version = "0.1.0"
+edition = "2021"
+
+[features]
+# Enables adapters that bridge the legacy OSEC/MagicArmor backends.
+legacy = ["dep:common", "dep:ebpf_backend", "dep:kernel_module", "dep:reporter", "dep:zcopy_mgr"]
+
+[dependencies]
+lg-core = { path = "../lg-core" }
+thiserror = "1.0.69"
+
+common = { path = "../common", optional = true }
+ebpf_backend = { path = "../ebpf_backend", optional = true }
+kernel_module = { path = "../kernel_module", optional = true }
+reporter = { path = "../reporter", optional = true }
+zcopy_mgr = { path = "../zcopy_mgr", optional = true }
+
+[dev-dependencies]
+tempfile = "3.26.0"

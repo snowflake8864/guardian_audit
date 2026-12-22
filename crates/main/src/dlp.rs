@@ -1,0 +1,555 @@
+//! LeakGuard runtime wiring inside the legacy agent main process.
+//!
+//! Builds a BackendManager around the adapter matching the active legacy
+//! backend, installs the eBPF/driver event taps, and runs a single background
+//! consumer thread that feeds LeakGuard events through the DLP pipeline.
+
+use lg_audit::AuditChain;
+use lg_backend::legacy::LegacyDriverAdapter;
+use lg_backend::manager::BackendManager;
+use lg_backend::legacy::LegacyEbpfAdapter;
+use lg_core::{BackendKind, CaptureBackend, ClassifierGate, ContentClassifier, Extractor, Hook};
+use lg_detect::DetectionEngine;
+use lg_policy::{load_policy_dir, DefaultPolicyEngine};
+use leakguard_agent::config::AgentConfig;
+use leakguard_agent::extract::TextFileExtractor;
+use leakguard_agent::pipeline::Pipeline;
+use leakguard_agent::responder::LocalResponder;
+use logging::{log_error, log_info, log_warn};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+const DEFAULT_CONFIG_PATH: &str = "/etc/leakguard/config.toml";
+const DEFAULT_AUDIT_PATH: &str = "/var/lib/leakguard/audit.jsonl";
+
+pub struct DlpRuntime {
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl DlpRuntime {
+    pub fn start(
+        backend_kind: BackendKind,
+        ebpf_adapter: Arc<LegacyEbpfAdapter>,
+        driver_adapter: Arc<LegacyDriverAdapter>,
+    ) -> Result<Self, String> {
+        let config = load_config()?;
+
+        let backends: Vec<Arc<dyn CaptureBackend>> = match backend_kind {
+            BackendKind::Bpf => vec![ebpf_adapter as Arc<dyn CaptureBackend>],
+            BackendKind::Driver => vec![driver_adapter as Arc<dyn CaptureBackend>],
+            BackendKind::UserSpace => Vec::new(),
+        };
+        let manager = BackendManager::new(None, false, backends);
+        let hooks = [
+            Hook::FileOpen,
+            Hook::FilePermission,
+            Hook::BprmCheckSecurity,
+            Hook::SocketConnect,
+            Hook::SocketSendmsg,
+            Hook::TaskKill,
+        ];
+        Self::start_with_manager(manager, config, &hooks)
+    }
+
+    fn start_with_manager(
+        manager: BackendManager,
+        config: AgentConfig,
+        hooks: &[Hook],
+    ) -> Result<Self, String> {
+        let classifier = build_classifier(&config)?;
+        Self::start_with_manager_and_classifier(manager, config, hooks, classifier)
+    }
+
+    fn start_with_manager_and_classifier(
+        mut manager: BackendManager,
+        config: AgentConfig,
+        hooks: &[Hook],
+        classifier: Option<Box<dyn ContentClassifier>>,
+    ) -> Result<Self, String> {
+        let selection = manager.activate(hooks).map_err(|e| e.to_string())?;
+        log_info!(
+            "[LeakGuard] backend effective={:?} audit_only={} fallback={:?} channels={:?}",
+            selection.effective,
+            selection.audit_only,
+            selection.fallback_reason,
+            selection.channel_backends
+        );
+
+        let policy_engine = build_policy_engine(&config)?;
+        let audit_path = resolve_audit_path(&config);
+        let audit = AuditChain::open(&audit_path).map_err(|e| e.to_string())?;
+        let extractor = TextFileExtractor::new(config.detect.max_file_bytes);
+        let analyzer = DetectionEngine::new();
+        let responder = LocalResponder::new(config.agent.mode);
+
+        let classifier = match classifier {
+            Some(classifier) if config.classifier.enabled => Some(classifier),
+            Some(_) => {
+                log_warn!(
+                    "[LeakGuard] classifier injected but [classifier].enabled=false; ignoring classifier"
+                );
+                None
+            }
+            None => None,
+        };
+        let classifier_gate: ClassifierGate = config.classifier.gate();
+
+        log_info!(
+            "[LeakGuard] runtime mode={:?} max_file_bytes={} audit={} classifier_available={} classifier_trigger={} min_rule_confidence={}",
+            config.agent.mode,
+            config.detect.max_file_bytes,
+            audit_path.display(),
+            classifier.is_some(),
+            config.classifier.trigger.as_str(),
+            config.classifier.min_rule_confidence
+        );
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_thread = Arc::clone(&stop);
+        let handle = std::thread::Builder::new()
+            .name("leakguard-dlp".to_string())
+            .spawn(move || {
+                let mut audit = audit;
+                let mut pipeline = Pipeline::new(
+                    &extractor,
+                    &analyzer,
+                    &policy_engine,
+                    &responder,
+                    &mut audit,
+                    None,
+                )
+                .with_classifier(classifier.as_deref())
+                .with_classifier_gate(classifier_gate);
+                while !stop_thread.load(Ordering::SeqCst) {
+                    match manager.poll_events(64) {
+                        Ok(events) if events.is_empty() => {
+                            std::thread::sleep(Duration::from_millis(50));
+                        }
+                        Ok(events) => {
+                            for event in events {
+                                if !extractor.supports(&event.content) {
+                                    continue;
+                                }
+                                match pipeline.process(&event) {
+                                    Ok(outcome) => {
+                                        if !outcome.detections.is_empty() {
+                                            let classes: Vec<&str> = outcome
+                                                .detections
+                                                .iter()
+                                                .flat_map(|detection| {
+                                                    detection
+                                                        .data_types
+                                                        .iter()
+                                                        .map(|class| class.as_str())
+                                                })
+                                                .collect();
+                                            log_info!(
+                                                "[LeakGuard] event={} path={:?} classes={:?} risk={} action={:?} blocked={} policy={:?}",
+                                                outcome.event_id,
+                                                event.object.path,
+                                                classes,
+                                                outcome.risk.score,
+                                                outcome.decision.action,
+                                                outcome.outcome.blocked,
+                                                outcome.decision.policy_id
+                                            );
+                                        }
+                                    }
+                                    Err(error) => {
+                                        log_error!(
+                                            "[LeakGuard] process event={} failed: {}",
+                                            event.id,
+                                            error
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        Err(error) => {
+                            log_warn!("[LeakGuard] poll_events failed: {}", error);
+                            std::thread::sleep(Duration::from_millis(200));
+                        }
+                    }
+                }
+                let _ = manager.detach_all();
+                log_info!("[LeakGuard] event consumer stopped");
+            })
+            .map_err(|e| e.to_string())?;
+
+        Ok(Self {
+            stop,
+            handle: Some(handle),
+        })
+    }
+
+    pub fn stop(mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn load_config() -> Result<AgentConfig, String> {
+    let path = std::env::var("LEAKGUARD_CONFIG")
+        .ok()
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_CONFIG_PATH));
+    if path.exists() {
+        AgentConfig::load(&path).map_err(|e| e.to_string())
+    } else {
+        log_info!(
+            "[LeakGuard] config {} not found, using observe defaults",
+            path.display()
+        );
+        Ok(AgentConfig::default())
+    }
+}
+
+fn build_policy_engine(config: &AgentConfig) -> Result<DefaultPolicyEngine, String> {
+    let policies = match config.policy.dir.as_deref() {
+        Some(dir) => load_policy_dir(Path::new(dir)).map_err(|e| e.to_string())?,
+        None => Vec::new(),
+    };
+    if policies.is_empty() {
+        Ok(DefaultPolicyEngine::with_defaults())
+    } else {
+        DefaultPolicyEngine::new(policies).map_err(|e| e.to_string())
+    }
+}
+
+/// Build the optional local ONNX content classifier from config.
+///
+/// Model/vocab loading failures are fail-safe: record the error and return
+/// None so the deterministic rules pipeline keeps running.
+fn build_classifier(config: &AgentConfig) -> Result<Option<Box<dyn ContentClassifier>>, String> {
+    let section = &config.classifier;
+    if !section.enabled {
+        return Ok(None);
+    }
+    let model_path = match section
+        .model_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+    {
+        Some(path) => PathBuf::from(path),
+        None => {
+            log_error!(
+                "[LeakGuard] classifier enabled but classifier.model_path is missing; running deterministic rules only"
+            );
+            return Ok(None);
+        }
+    };
+    let vocab_path = match section
+        .vocab_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+    {
+        Some(path) => PathBuf::from(path),
+        None => {
+            log_error!(
+                "[LeakGuard] classifier enabled but classifier.vocab_path is missing; running deterministic rules only"
+            );
+            return Ok(None);
+        }
+    };
+
+    let onnx_config = lg_ai::OnnxClassifierConfig {
+        model_id: section.model_id.clone(),
+        version: section.model_version.clone(),
+        model_path,
+        vocab_path,
+        labels: section.labels.clone(),
+        ignore_labels: section.ignore_labels.clone(),
+        max_seq_len: section.max_seq_len,
+        confidence_threshold: section.confidence_threshold,
+        lowercase: section.lowercase,
+    };
+
+    match lg_ai::OnnxClassifier::load(onnx_config) {
+        Ok(classifier) => {
+            let info = classifier.model_info();
+            log_info!(
+                "[LeakGuard] ONNX classifier loaded model={} version={} checksum={:?}",
+                info.model_id,
+                info.version,
+                info.checksum
+            );
+            Ok(Some(Box::new(classifier)))
+        }
+        Err(error) => {
+            log_error!(
+                "[LeakGuard] failed to load ONNX classifier: {}; running deterministic rules only",
+                error
+            );
+            Ok(None)
+        }
+    }
+}
+
+fn resolve_audit_path(config: &AgentConfig) -> PathBuf {
+    std::env::var("LEAKGUARD_AUDIT")
+        .ok()
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| config.audit.path.as_ref().map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_AUDIT_PATH))
+}
+
+pub fn local_hostname() -> String {
+    if let Ok(content) = std::fs::read_to_string("/etc/hostname") {
+        let name = content.trim();
+        if !name.is_empty() {
+            return name.to_string();
+        }
+    }
+    std::env::var("HOSTNAME").unwrap_or_else(|_| "local".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lg_ai::FakeClassifier;
+    use lg_core::{
+        Capability, Channel, ClassificationId, ContentRef, CoreResult, Detection, Event, EventId,
+        Evidence, Hash, HostId, Object, Operation, SensitivityLabel, Verdict,
+    };
+    use std::sync::Mutex;
+
+    struct OneShotBackend {
+        event: Mutex<Option<Event>>,
+    }
+
+    impl CaptureBackend for OneShotBackend {
+        fn kind(&self) -> BackendKind {
+            BackendKind::Bpf
+        }
+
+        fn probe(&self) -> Capability {
+            Capability {
+                backend: BackendKind::Bpf,
+                available: true,
+                channels: vec![Channel::Fs],
+                lsm_hooks: true,
+                sync_verdict: false,
+                audit_only: false,
+                reasons: Vec::new(),
+                warnings: Vec::new(),
+            }
+        }
+
+        fn poll_events(&self, max: usize) -> CoreResult<Vec<Event>> {
+            if max == 0 {
+                return Ok(Vec::new());
+            }
+            Ok(self.event.lock().unwrap().take().into_iter().collect())
+        }
+
+        fn submit_verdict(&self, _verdict: &Verdict) -> CoreResult<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn worker_consumes_events_and_writes_audit() {
+        let dir = tempfile::tempdir().unwrap();
+        let audit = dir.path().join("audit.jsonl");
+        let config = AgentConfig::from_toml_str(
+            &format!(
+                "[agent]\nmode = \"observe\"\n[audit]\npath = \"{}\"\n",
+                audit.display()
+            ),
+            "test",
+        )
+        .unwrap();
+
+        let mut event = Event::new(
+            EventId::from("e1"),
+            HostId::from("host-test"),
+            Channel::Fs,
+            Operation::Read,
+            Object {
+                path: Some("/virtual/customer.txt".to_string()),
+                ..Default::default()
+            },
+        );
+        event.content = ContentRef {
+            inline_text: Some("card=4111 1111 1111 1111".to_string()),
+            ..Default::default()
+        };
+
+        let backend = Arc::new(OneShotBackend {
+            event: Mutex::new(Some(event)),
+        });
+        let manager = BackendManager::new(None, false, vec![backend as Arc<dyn CaptureBackend>]);
+        let runtime = DlpRuntime::start_with_manager(manager, config, &[]).unwrap();
+
+        let mut written = false;
+        for _ in 0..100 {
+            if std::fs::metadata(&audit)
+                .map(|meta| meta.len() > 0)
+                .unwrap_or(false)
+            {
+                written = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        runtime.stop();
+        assert!(written, "audit file should receive a record");
+        let report = lg_audit::verify_chain(&audit).unwrap();
+        assert_eq!(report.records, 1);
+        let text = std::fs::read_to_string(&audit).unwrap();
+        assert!(!text.contains("4111111111111111"));
+        assert!(text.contains("****1111"));
+    }
+
+    #[test]
+    fn injected_classifier_runs_through_main_runtime_when_enabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let audit = dir.path().join("audit.jsonl");
+        let config = AgentConfig::from_toml_str(
+            &format!(
+                "[agent]\nmode = \"observe\"\n[audit]\npath = \"{}\"\n[classifier]\nenabled = true\ntrigger = \"suspicious_egress\"\nmin_rule_confidence = 0.85\nmodel_path = \"/tmp/unused.onnx\"\nvocab_path = \"/tmp/unused_vocab.txt\"\nlabels = [\"BENIGN\", \"HEALTH_DATA\"]\nignore_labels = [\"BENIGN\"]\n",
+                audit.display()
+            ),
+            "test",
+        )
+        .unwrap();
+
+        let mut event = Event::new(
+            EventId::from("e-classifier"),
+            HostId::from("host-test"),
+            Channel::Network,
+            Operation::Upload,
+            Object::default(),
+        );
+        event.content = ContentRef {
+            inline_text: Some("ordinary outbound content".to_string()),
+            ..Default::default()
+        };
+
+        let backend = Arc::new(OneShotBackend {
+            event: Mutex::new(Some(event)),
+        });
+        let manager = BackendManager::new(None, false, vec![backend as Arc<dyn CaptureBackend>]);
+        let classifier = FakeClassifier::new().with_hit(Detection {
+            data_types: vec![ClassificationId::from("HEALTH_DATA")],
+            label: SensitivityLabel::Confidential,
+            confidence: 0.92,
+            masked_value: "****".to_string(),
+            fingerprint: Hash::from("model-fp"),
+            evidence: vec![Evidence {
+                rule_id: "fake:model".to_string(),
+                detail: "test hit".to_string(),
+                span: None,
+                model_version: Some("fake-classifier:v0.1.0".to_string()),
+            }],
+        });
+
+        let runtime = DlpRuntime::start_with_manager_and_classifier(
+            manager,
+            config,
+            &[],
+            Some(Box::new(classifier)),
+        )
+        .unwrap();
+
+        let mut audit_text = String::new();
+        for _ in 0..100 {
+            if let Ok(text) = std::fs::read_to_string(&audit) {
+                if !text.trim().is_empty() {
+                    audit_text = text;
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        runtime.stop();
+
+        assert!(!audit_text.is_empty(), "audit file should receive a record");
+        assert!(audit_text.contains("HEALTH_DATA"), "audit: {audit_text}");
+        assert!(
+            audit_text.contains("fake-classifier:v0.1.0"),
+            "audit: {audit_text}"
+        );
+        assert_eq!(lg_audit::verify_chain(&audit).unwrap().records, 1);
+    }
+
+    #[test]
+    fn invalid_onnx_model_falls_back_to_deterministic() {
+        let config = AgentConfig::from_toml_str(
+            r#"
+[classifier]
+enabled = true
+model_path = "/nonexistent/model.onnx"
+vocab_path = "/nonexistent/vocab.txt"
+labels = ["BENIGN", "SECRET_DATA"]
+ignore_labels = ["BENIGN"]
+"#,
+            "test",
+        )
+        .unwrap();
+        assert!(build_classifier(&config).unwrap().is_none());
+    }
+
+    #[test]
+    fn real_onnx_model_runs_through_main_runtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let audit = dir.path().join("audit.jsonl");
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../lg-ai/tests/fixtures");
+        let config = AgentConfig::from_toml_str(
+            &format!(
+                "[agent]\nmode = \"observe\"\n[audit]\npath = \"{}\"\n[classifier]\nenabled = true\ntrigger = \"suspicious_egress\"\nmodel_path = \"{}\"\nvocab_path = \"{}\"\nmodel_id = \"tiny-onnx\"\nmodel_version = \"1\"\nlabels = [\"BENIGN\", \"SECRET_DATA\"]\nignore_labels = [\"BENIGN\"]\nmax_seq_len = 8\nconfidence_threshold = 0.6\nlowercase = true\n",
+                audit.display(),
+                fixtures.join("tiny_classifier.onnx").display(),
+                fixtures.join("vocab.txt").display()
+            ),
+            "test",
+        )
+        .unwrap();
+
+        let mut event = Event::new(
+            EventId::from("e-onnx"),
+            HostId::from("host-test"),
+            Channel::Network,
+            Operation::Upload,
+            Object::default(),
+        );
+        event.content = ContentRef {
+            inline_text: Some("hello secret world".to_string()),
+            ..Default::default()
+        };
+
+        let backend = Arc::new(OneShotBackend {
+            event: Mutex::new(Some(event)),
+        });
+        let manager = BackendManager::new(None, false, vec![backend as Arc<dyn CaptureBackend>]);
+        let runtime = DlpRuntime::start_with_manager(manager, config, &[]).unwrap();
+
+        let mut audit_text = String::new();
+        for _ in 0..100 {
+            if let Ok(text) = std::fs::read_to_string(&audit) {
+                if !text.trim().is_empty() {
+                    audit_text = text;
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        runtime.stop();
+
+        assert!(!audit_text.is_empty(), "audit file should receive a record");
+        assert!(audit_text.contains("SECRET_DATA"), "audit: {audit_text}");
+        assert!(audit_text.contains("tiny-onnx:v1"), "audit: {audit_text}");
+        assert_eq!(lg_audit::verify_chain(&audit).unwrap().records, 1);
+    }
+}

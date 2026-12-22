@@ -1,0 +1,24 @@
+[package]
+name = "online"
+version = "0.10.6"
+edition = "2021"
+resolver = "2" 
+
+[dependencies]
+libc = "0.2"
+get_if_addrs = "0.5"
+tokio = { version = "1.23", features = ["net", "macros"] }
+#tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["tls12"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+hostinfo = { path = "../hostinfo" }
+net_client = { path = "../net_client" }
+system_metrics = { path = "../system_metrics" }
+config = { path = "../config" }
+common = { path = "../common" }
+logging = { path = "../logging" }
+log = "0.4"
+chrono = "0.4"
+grpc_gateway = { path = "../grpc_gateway" }
+agent_local_svc = { path = "../agent_local_svc" }

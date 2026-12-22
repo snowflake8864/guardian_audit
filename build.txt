@@ -1,0 +1,46 @@
+rustup default stable
+rustup target add aarch64-unknown-linux-musl
+cargo zigbuild --target aarch64-unknown-linux-musl --release
+rustup target add x86_64-unknown-linux-musl
+cargo zigbuild --target x86_64-unknown-linux-musl --release
+rustup target add loongarch64-unknown-linux-musl 
+cargo zigbuild --target loongarch64-unknown-linux-musl --release
+
+cargo zigbuild --release  --target aarch64-unknown-linux-gnu
+
+rustup default nightly
+sudo apt-get install gcc-mips64el-linux-gnuabi64 binutils-mips64el-linux-gnuabi64
+cargo +nightly build -Z build-std=std,panic_abort --target mips64el-unknown-linux-gnuabi64 --release
+sudo qemu-mips64el-static -L /usr/mips64el-linux-gnuabi64 target/mips64el-unknown-linux-gnuabi64/release/MagicArmor_0
+
+#rustup install nightly
+rustup default nightly
+rustup component add rust-src --toolchain nightly
+rustup target add loongarch64-unknown-linux-gnu --toolchain nightly
+cargo +nightly build -Z build-std=std,panic_abort --target loongarch64-unknown-linux-gnu --release
+
+[target.loongarch64-unknown-linux-gnu]
+linker = "/home/zebra/loongarch64-toolchain/cross-tools/bin/loongarch64-unknown-linux-gnu-gcc"
+
+
+
+
+rustup update nightly
+rustup default nightly
+rustup target add mips64-unknown-linux-muslabi64 --toolchain nightly
+cargo +nightly build --release --target mips64-unknown-linux-muslabi64
+
+rustup default stable
+# x86_64
+cargo zigbuild --target x86_64-unknown-linux-musl --release
+
+# aarch64
+cargo zigbuild --target aarch64-unknown-linux-musl --release
+
+# mips64el
+cargo +nightly zigbuild -Z build-std=std,panic_abort --target mips64el-unknown-linux-gnuabi64 --release --no-default-features
+cargo +nightly zigbuild -Z build-std=std,panic_abort --target mips64el-unknown-linux-muslabi64 --release --no-default-features
+
+
+# loongarch64
+cargo zigbuild --target loongarch64-unknown-linux-musl --release --no-default-features

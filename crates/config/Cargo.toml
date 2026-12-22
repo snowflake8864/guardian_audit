@@ -1,0 +1,14 @@
+[package]
+name = "config"
+version = "0.10.6"
+edition = "2021"
+resolver = "2"
+
+[dependencies]
+configparser = "3.1.0"  
+hostinfo = { path =  "../hostinfo" }
+once_cell = "1.17"
+logging = { path = "../logging" }
+log = "0.4"
+regex = "1"
+

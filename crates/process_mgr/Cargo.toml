@@ -1,0 +1,17 @@
+[package]
+name = "process_mgr"
+version = "0.10.6"
+edition = "2021"
+resolver = "2" 
+
+[dependencies]
+#md-5 = { path = "../md5" }
+md-5 = "0.10"
+uuid = { version = "1", features = ["v4"] }  # 开启 v4 版本支持
+hex = "0.4"
+once_cell = "1.17"
+common = { path = "../common" }
+logging = { path = "../logging" }
+log = "0.4"
+local_store = { path = "../local_store" }
+config = { path = "../config" }

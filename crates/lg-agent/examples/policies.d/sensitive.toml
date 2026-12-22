@@ -1,0 +1,16 @@
+# Default P1 policy: alert on high-confidence sensitive data.
+[[policy]]
+id = "sensitive-alert"
+version = 1
+priority = 100
+match = { classifications = ["CN_ID_CARD", "BANK_CARD", "PRIVATE_KEY", "AWS_ACCESS_KEY", "GITHUB_TOKEN"], min_confidence = 0.8 }
+response = { level = "L1", action = "Alert", enforcement_mode = "reactive" }
+
+# Example gray rollout of a stricter policy (alert only initially).
+[[policy]]
+id = "bankcard-block-gray"
+version = 1
+priority = 110
+match = { classifications = ["BANK_CARD"], min_confidence = 0.85 }
+response = { level = "L2", action = "Block", enforcement_mode = "reactive" }
+gray = { only_alert = true, sample_rate = 0.2 }

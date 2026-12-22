@@ -1,0 +1,15 @@
+[package]
+name = "lg-audit"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+lg-core = { path = "../lg-core" }
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.149"
+sha2 = "0.10.9"
+hex = "0.4.3"
+thiserror = "1.0.69"
+
+[dev-dependencies]
+tempfile = "3.26.0"

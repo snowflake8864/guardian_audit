@@ -1,0 +1,71 @@
+syntax = "proto3";
+package jump;
+
+import "common.proto";
+
+service JumpService {
+    rpc GetJumpStatus(common.Empty) returns (JumpStatus);
+    rpc ExecuteIpJump(IpJumpRequest) returns (IpJumpResponse);
+    rpc ExecutePwJump(PwJumpRequest) returns (PwJumpResponse);
+}
+
+// 对应 Rust: rules_jump_mgr::IpJumpConfig
+message IpJumpRequest {
+    string gateway = 1;
+    string source_ip = 2;
+    string target_ip = 3;
+    uint32 mode = 4;
+    uint32 allow_size = 5;
+    uint32 aging_time = 6;
+    uint32 active_time = 7;
+}
+
+// 对应 Rust: rules_jump_mgr::PutIpJumpInfo
+message IpJumpResponse {
+    bool success = 1;
+    string source_ip = 2;
+    string target_ip = 3;
+    string gateway = 4;
+    string agent_ip = 5;
+    uint32 status = 6;
+    string reason = 7;
+}
+
+message PwJumpRequest {
+    string new_password = 1;
+}
+
+// 对应 Rust: rules_jump_mgr::PutPwJumpInfo
+message PwJumpResponse {
+    bool success = 1;
+    uint32 status = 2;
+    string reason = 3;
+}
+
+message JumpStatus {
+    // IP 跳变状态
+    string current_ip = 1;              // 当前主 IP（来自服务器 newestJumpInfo.ip_jump.ip）
+    bool   ip_jump_active = 2;          // 是否正在周期跳变
+    uint32 active_time = 3;             // 周期间隔（秒），0=单次已完成
+    uint32 aging_time = 4;              // 老化时间（分钟）
+    uint32 mode = 5;                    // 1=Keep，2=Replace
+    string source_ip = 6;               // 跳变源 IP
+    string target_ip = 7;               // 跳变目标 IP/CIDR
+    string gateway = 8;                 // 网关
+    string last_ip_jump_time = 9;       // 上次 IP 跳变时间
+
+    // 密码跳变状态
+    string current_password = 10;       // 跳变后的新密码（来自服务器 newestJumpInfo.pw_jump.pw）
+    string last_pw_jump_user = 11;      // 被修改密码的用户名
+    string last_pw_jump_time = 12;      // 上次密码跳变时间
+
+    // 来自服务器 /v1/newestJumpInfo 的补充信息
+    uint32 ip_scheme = 13;              // IP 跳变方案编号
+    string ip_cycle_label = 14;         // IP 跳变频率描述（如"每周"）
+    string ip_timing_label = 15;        // IP 跳变时机描述（如"周一凌晨"）
+    string ip_way_label = 16;           // IP 跳变方式描述（如"顺序"）
+
+    uint32 pw_scheme = 17;              // 口令跳变方案编号
+    string pw_cycle_label = 18;         // 口令跳变频率描述
+    string pw_timing_label = 19;        // 口令跳变时机描述
+}

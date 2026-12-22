@@ -1,0 +1,18 @@
+syntax = "proto3";
+
+package daemon_control;
+
+import "common.proto";
+
+// 运维控制接口：让 Agent 正常退出。
+// 调用需要口令校验。
+message ShutdownRequest {
+    // 接受 `veda <token>`、`veda <token> <0|1>` 或裸 token
+    string password = 1;
+}
+
+service DaemonControlService {
+    // 校验通过后：先返回响应，再发送 SIGTERM，
+    // 复用 main 里已有的优雅退出流程（卸载 eBPF/XDP/TC）。
+    rpc Shutdown(ShutdownRequest) returns (common.SimpleResponse);
+}

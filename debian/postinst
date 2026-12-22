@@ -1,0 +1,106 @@
+#!/bin/bash
+set -e
+
+# Post-install script for DEB package
+# Using /etc/init.d for all Linux distros
+
+# Set ownership
+chown -R root:root /opt/osec
+
+ARCH=$(uname -m)
+case $ARCH in
+    x86_64|amd64)       BIN_DIR="x86_64-unknown-linux-musl" ;;
+    aarch64|arm64)      BIN_DIR="aarch64-unknown-linux-musl" ;;
+    mips64)             BIN_DIR="mips64el-unknown-linux-gnuabi64" ;;
+    loongarch64)        BIN_DIR="loongarch64-unknown-linux-musl" ;;
+    *) echo "Unsupported architecture: $ARCH"; exit 1 ;;
+esac
+
+INSTALL_DIR="/opt/osec"
+
+# Deploy binaries
+if [ -f "$INSTALL_DIR/$BIN_DIR/MagicArmor_0" ]; then
+    cp -f "$INSTALL_DIR/$BIN_DIR/MagicArmor_0" "$INSTALL_DIR/MagicArmor_0"
+    chmod +x "$INSTALL_DIR/MagicArmor_0"
+else
+    echo "ERROR: MagicArmor_0 binary missing!"
+    exit 1
+fi
+
+# Deploy kernel module
+COPIED_ANY=0
+for f in "$INSTALL_DIR/$BIN_DIR"/osec_base.ko-*; do
+    if [ -f "$f" ]; then
+        cp -f "$f" "$INSTALL_DIR/"
+        chmod 644 "$INSTALL_DIR/$(basename "$f")"
+        COPIED_ANY=1
+    fi
+done
+
+if [ "$COPIED_ANY" = "0" ]; then
+    echo "WARNING: No kernel module found for $ARCH"
+fi
+
+# Deploy agent_manager
+if [ -f "$INSTALL_DIR/$BIN_DIR/MagicArmorAgent" ]; then
+    cp -f "$INSTALL_DIR/$BIN_DIR/MagicArmorAgent" "$INSTALL_DIR/MagicArmorAgent"
+    chmod +x "$INSTALL_DIR/MagicArmorAgent"
+fi
+
+# Handle external config.ini - update net_info.ini
+if [ -f /opt/config.ini ]; then
+    RAW_URL=$(grep -E '^[[:space:]]*URL' /opt/config.ini | cut -d= -f2 | tr -d ' ' | tr -d '\r')
+    RAW_URL=${RAW_URL// /}
+    CLEAN_URL=$(echo "$RAW_URL" | sed -E 's#^https?://##')
+    if [[ "$CLEAN_URL" == *:* ]]; then
+        NEW_IP=${CLEAN_URL%%:*}
+        NEW_PORT=${CLEAN_URL##*:}
+    else
+        NEW_IP=$CLEAN_URL
+        CONFIG_PORT=$(sed -nr 's/^[[:space:]]*PORT[[:space:]]*=[[:space:]]*([0-9]+).*$/\1/p' /opt/config.ini | tr -d '\r')
+        if [ -n "$CONFIG_PORT" ]; then
+            NEW_PORT=$CONFIG_PORT
+        elif [[ "$RAW_URL" == https://* ]]; then
+            NEW_PORT="443"
+        else
+            NEW_PORT="80"
+        fi
+    fi
+    NEW_USERID=$(sed -nr 's/^[[:space:]]*USER_ID[[:space:]]*=(.*)$/\1/p' /opt/config.ini | tr -d '\r')
+    
+    TARGET_FILE="$INSTALL_DIR/net_info.ini"
+    if [ -f "$TARGET_FILE" ]; then
+        sed -i "s|^[[:space:]]*SERVER_IP[[:space:]]*=.*|SERVER_IP=$NEW_IP|" "$TARGET_FILE"
+        sed -i "s|^[[:space:]]*SERVER_PORT[[:space:]]*=.*|SERVER_PORT=$NEW_PORT|" "$TARGET_FILE"
+        sed -i "s|^[[:space:]]*USER_ID[[:space:]]*=.*|USER_ID=$NEW_USERID|" "$TARGET_FILE"
+        sed -i "s|^[[:space:]]*SERVERIPPORT[[:space:]]*=.*|SERVERIPPORT=https://$NEW_IP:$NEW_PORT|" "$TARGET_FILE"
+    fi
+fi
+
+# Setup services using /etc/init.d
+cp -f "$INSTALL_DIR/osec.init" /etc/init.d/osec
+cp -f "$INSTALL_DIR/agent_manager.init" /etc/init.d/agent_manager
+chmod +x /etc/init.d/osec /etc/init.d/agent_manager
+
+# Add to startup
+if command -v update-rc.d >/dev/null 2>&1; then
+    update-rc.d osec defaults >/dev/null 2>&1 || true
+    update-rc.d agent_manager defaults >/dev/null 2>&1 || true
+elif command -v chkconfig >/dev/null 2>&1; then
+    chkconfig --add osec >/dev/null 2>&1 || true
+    chkconfig --add agent_manager >/dev/null 2>&1 || true
+    chkconfig osec on >/dev/null 2>&1 || true
+    chkconfig agent_manager on >/dev/null 2>&1 || true
+fi
+
+# Start services
+service osec start >/dev/null 2>&1 || true
+service agent_manager start >/dev/null 2>&1 || true
+
+# Cleanup arch dirs
+rm -rf "$INSTALL_DIR/x86_64-unknown-linux-musl" \
+       "$INSTALL_DIR/aarch64-unknown-linux-musl" \
+       "$INSTALL_DIR/mips64el-unknown-linux-gnuabi64" \
+       "$INSTALL_DIR/loongarch64-unknown-linux-musl"
+
+echo "OSEC installation completed."

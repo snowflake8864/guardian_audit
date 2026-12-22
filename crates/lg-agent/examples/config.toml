@@ -1,0 +1,31 @@
+# P1 sample configuration for leakguard-agent
+[agent]
+mode = "observe"                 # observe | protect
+host = "workstation-01"
+
+[detect]
+max_file_bytes = 26214400        # 25 MB
+
+[policy]
+dir = "/etc/leakguard/policies.d"
+
+[audit]
+path = "/var/lib/leakguard/audit.jsonl"
+
+[classifier]
+enabled = false                 # optional local ONNX classifier
+trigger = "suspicious_egress"   # always | egress | suspicious_egress
+min_rule_confidence = 0.85      # conclusive deterministic hits skip the classifier
+
+# Required when enabled: ONNX text classifier + WordPiece vocab.txt.
+# Example: a BERT/MiniLM-style sequence classifier with inputs
+# input_ids [, attention_mask, token_type_ids] and output logits [1, num_labels].
+# model_path = "/var/lib/leakguard/models/classifier.onnx"
+# vocab_path = "/var/lib/leakguard/models/vocab.txt"
+# model_id = "onnx-local"
+# model_version = "1"
+# labels = ["BENIGN", "BANK_CARD", "CN_ID_CARD", "PRIVATE_KEY"]  # output order
+# ignore_labels = ["BENIGN"]     # benign labels are never emitted
+# max_seq_len = 256
+# confidence_threshold = 0.6
+# lowercase = true
