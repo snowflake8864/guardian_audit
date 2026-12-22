@@ -317,6 +317,14 @@ pub struct DlpConfig {
     pub max_file_bytes: u64,
     pub policy_dir: Option<String>,
     pub audit_path: Option<String>,
+    /// 是否采集所有常规文件（排除 EXCLUDE_DIRS / agent 自身）；为 false 时按 WATCH_DIRS 采集
+    pub watch_all: bool,
+    /// 递归监控目录列表
+    pub watch_dirs: Vec<String>,
+    /// 排除目录列表（伪文件系统、agent 自身目录等）
+    pub exclude_dirs: Vec<String>,
+    /// 同一 (dev,inode,op,tgid) 去重窗口（毫秒）
+    pub dedup_ttl_ms: u32,
     // 可选本地 ONNX 分类器
     pub classifier_enabled: bool,
     pub classifier_trigger: DlpClassifierTrigger,
@@ -340,6 +348,17 @@ impl Default for DlpConfig {
             max_file_bytes: 25 * 1024 * 1024,
             policy_dir: Some("/etc/leakguard/policies.d".to_string()),
             audit_path: Some("/var/lib/leakguard/audit.jsonl".to_string()),
+            watch_all: true,
+            watch_dirs: Vec::new(),
+            exclude_dirs: vec![
+                "/proc".to_string(),
+                "/sys".to_string(),
+                "/dev".to_string(),
+                "/run".to_string(),
+                "/var/lib/leakguard".to_string(),
+                "/opt/osec".to_string(),
+            ],
+            dedup_ttl_ms: 1000,
             classifier_enabled: false,
             classifier_trigger: DlpClassifierTrigger::SuspiciousEgress,
             min_rule_confidence: 0.85,
@@ -1059,6 +1078,25 @@ impl NetInfoConfig {
         if let Some(value) = ini.get("DLP", "AUDIT_PATH") {
             config.dlp.audit_path = parse_ini_opt_string(&value);
         }
+        let mut watch_all_explicit = false;
+        if let Some(value) = ini.get("DLP", "WATCH_ALL") {
+            config.dlp.watch_all = parse_ini_bool(&value);
+            watch_all_explicit = true;
+        }
+        if let Some(value) = ini.get("DLP", "WATCH_DIRS") {
+            config.dlp.watch_dirs = parse_ini_csv(&value);
+            if !watch_all_explicit && !config.dlp.watch_dirs.is_empty() {
+                config.dlp.watch_all = false;
+            }
+        }
+        if let Some(value) = ini.get("DLP", "EXCLUDE_DIRS") {
+            config.dlp.exclude_dirs = parse_ini_csv(&value);
+        }
+        if let Some(value) = ini.get("DLP", "DEDUP_TTL_MS") {
+            if let Ok(ms) = value.trim().parse::<u32>() {
+                config.dlp.dedup_ttl_ms = ms;
+            }
+        }
         if let Some(value) = ini.get("DLP", "CLASSIFIER_ENABLED") {
             config.dlp.classifier_enabled = parse_ini_bool(&value);
         }
@@ -1296,6 +1334,10 @@ impl NetInfoConfig {
             "AUDIT_PATH={}",
             self.dlp.audit_path.as_deref().unwrap_or("")
         )?;
+        writeln!(file, "WATCH_ALL={}", self.dlp.watch_all as u8)?;
+        writeln!(file, "WATCH_DIRS={}", self.dlp.watch_dirs.join(","))?;
+        writeln!(file, "EXCLUDE_DIRS={}", self.dlp.exclude_dirs.join(","))?;
+        writeln!(file, "DEDUP_TTL_MS={}", self.dlp.dedup_ttl_ms)?;
         writeln!(
             file,
             "CLASSIFIER_ENABLED={}",
@@ -1530,6 +1572,10 @@ LOWERCASE=0
         assert!(config.dlp.enabled);
         assert_eq!(config.dlp.mode, DlpMode::Observe);
         assert_eq!(config.dlp.audit_path.as_deref(), Some("/var/lib/leakguard/audit.jsonl"));
+        assert!(config.dlp.watch_all);
+        assert!(config.dlp.watch_dirs.is_empty());
+        assert_eq!(config.dlp.exclude_dirs.len(), 6);
+        assert_eq!(config.dlp.dedup_ttl_ms, 1000);
         assert_eq!(config.dlp.ignore_labels.len(), 4);
 
         config.dlp.enabled = true;
@@ -1543,6 +1589,10 @@ LOWERCASE=0
         config.dlp.max_seq_len = 128;
         config.dlp.confidence_threshold = 0.65;
         config.dlp.lowercase = false;
+        config.dlp.watch_all = false;
+        config.dlp.watch_dirs = vec!["/home".to_string(), "/data".to_string()];
+        config.dlp.exclude_dirs = vec!["/proc".to_string(), "/sys".to_string()];
+        config.dlp.dedup_ttl_ms = 2500;
 
         let path = temp_ini_path("roundtrip");
         config.to_ini(path.to_str().unwrap()).unwrap();
@@ -1572,6 +1622,10 @@ LOWERCASE=0
         assert_eq!(loaded.dlp.max_seq_len, 128);
         assert_eq!(loaded.dlp.confidence_threshold, 0.65);
         assert!(!loaded.dlp.lowercase);
+        assert!(!loaded.dlp.watch_all);
+        assert_eq!(loaded.dlp.watch_dirs, vec!["/home", "/data"]);
+        assert_eq!(loaded.dlp.exclude_dirs, vec!["/proc", "/sys"]);
+        assert_eq!(loaded.dlp.dedup_ttl_ms, 2500);
     }
 }
 

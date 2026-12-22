@@ -393,6 +393,58 @@ pub fn local_hostname() -> String {
     std::env::var("HOSTNAME").unwrap_or_else(|_| "local".to_string())
 }
 
+/// Load and attach the independent DLP BPF collector (dlp_agent.bpf.o) and
+/// start its ringbuf reader. Does not depend on file_agent / tamper / extort.
+#[cfg(feature = "ebpf")]
+pub fn setup_dlp_bpf_collector(
+    ebpf: &Arc<ebpf_backend::EbpfBackend>,
+    bpf_dir: &str,
+    dlp: &DlpConfig,
+) -> Result<(), String> {
+    if !dlp.enabled {
+        return Ok(());
+    }
+    let cfg = ebpf_backend::types::DlpBpfConfig {
+        enabled: 1,
+        watch_all: dlp.watch_all as u8,
+        ops_mask: 0x1f, // read | write | create | delete | rename
+        pad: 0,
+        agent_tgid: std::process::id(),
+        dedup_ttl_ms: dlp.dedup_ttl_ms,
+    };
+    let watch_dirs: Vec<PathBuf> = dlp
+        .watch_dirs
+        .iter()
+        .map(|path| path.trim())
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .collect();
+    let exclude_dirs: Vec<PathBuf> = dlp
+        .exclude_dirs
+        .iter()
+        .map(|path| path.trim())
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .collect();
+    if !dlp.watch_all && watch_dirs.is_empty() {
+        log_warn!(
+            "[LeakGuard] DLP BPF collector: WATCH_ALL=0 且 WATCH_DIRS 为空，不会采集任何文件事件"
+        );
+    }
+    ebpf.setup_dlp_collector(bpf_dir, &cfg, &watch_dirs, &exclude_dirs)
+        .map_err(|e| e.to_string())?;
+    ebpf.start_dlp_event_reader();
+    log_info!(
+        "[LeakGuard] 独立 DLP BPF 采集器已启用 (watch_all={} watch_dirs={} exclude_dirs={} dedup_ttl_ms={})",
+        dlp.watch_all,
+        watch_dirs.len(),
+        exclude_dirs.len(),
+        dlp.dedup_ttl_ms
+    );
+    Ok(())
+}
+
+
 #[cfg(test)]
 mod tests {
     use super::*;

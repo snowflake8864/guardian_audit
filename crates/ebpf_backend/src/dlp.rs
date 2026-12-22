@@ -468,3 +468,157 @@ mod tests {
         assert!(ev.context.tags.contains(&"dns_event".to_string()));
     }
 }
+
+// --- 独立 DLP BPF 采集器事件 (dlp_agent.bpf.c) ---
+pub const DLP_OP_READ: u8 = 1;
+pub const DLP_OP_WRITE: u8 = 2;
+pub const DLP_OP_CREATE: u8 = 4;
+pub const DLP_OP_DELETE: u8 = 8;
+pub const DLP_OP_RENAME: u8 = 16;
+
+pub const DLP_PATH_MAX: usize = 256;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct DlpFileEvent {
+    pub ts_ns: u64,
+    pub dev: u64,
+    pub inode: u64,
+    pub parent_dev: u64,
+    pub parent_inode: u64,
+    pub pid: u32,
+    pub tgid: u32,
+    pub uid: u32,
+    pub _pad: u32,
+    pub op: u8,
+    pub flags: u8,
+    pub path_len: u16,
+    pub comm: [u8; 16],
+    pub path: [u8; DLP_PATH_MAX],
+    pub old_path: [u8; DLP_PATH_MAX],
+}
+
+const _: () = assert!(std::mem::size_of::<DlpFileEvent>() == 592);
+
+fn fixed_c_string(bytes: &[u8]) -> String {
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    String::from_utf8_lossy(&bytes[..end]).to_string()
+}
+
+pub fn dlp_bpf_event_to_event(ev: &DlpFileEvent) -> Event {
+    let path = fixed_c_string(&ev.path);
+    let old_path = fixed_c_string(&ev.old_path);
+    let comm = fixed_c_string(&ev.comm);
+
+    let operation = if ev.op & DLP_OP_RENAME != 0 {
+        Operation::Rename
+    } else if ev.op & DLP_OP_DELETE != 0 {
+        Operation::Delete
+    } else if ev.flags & 1 != 0 || ev.op & DLP_OP_WRITE != 0 {
+        Operation::Write
+    } else if ev.op & DLP_OP_READ != 0 {
+        Operation::Read
+    } else {
+        Operation::Other
+    };
+
+    let mut event = Event::new(
+        next_event_id("dlp-bpf"),
+        default_host(),
+        Channel::Fs,
+        operation,
+        Object {
+            path: Some(path.clone()),
+            inode: Some(ev.inode),
+            device: Some(ev.dev.to_string()),
+            ..Default::default()
+        },
+    );
+    event.subject = Subject {
+        uid: ev.uid,
+        pid: ev.pid,
+        tgid: ev.tgid,
+        ..Default::default()
+    };
+    event.content = ContentRef {
+        path: Some(path),
+        ..Default::default()
+    };
+
+    let mut extra = BTreeMap::new();
+    extra.insert("source".to_string(), "dlp-bpf".to_string());
+    extra.insert("comm".to_string(), comm);
+    extra.insert("op_bits".to_string(), ev.op.to_string());
+    extra.insert("flags".to_string(), ev.flags.to_string());
+    extra.insert("dev".to_string(), ev.dev.to_string());
+    extra.insert("inode".to_string(), ev.inode.to_string());
+    if !old_path.is_empty() {
+        extra.insert("old_path".to_string(), old_path);
+    }
+    let mut tags = vec!["dlp_bpf".to_string()];
+    if ev.flags & 1 != 0 {
+        tags.push("created".to_string());
+    }
+    event.context = Context {
+        tags,
+        extra,
+        ..Default::default()
+    };
+    event
+}
+
+#[cfg(test)]
+mod dlp_bpf_tests {
+    use super::*;
+
+    fn sample_event() -> DlpFileEvent {
+        let mut ev: DlpFileEvent = unsafe { std::mem::zeroed() };
+        ev.dev = 2050;
+        ev.inode = 42;
+        ev.parent_dev = 2050;
+        ev.parent_inode = 41;
+        ev.pid = 100;
+        ev.tgid = 100;
+        ev.uid = 1000;
+        ev.op = DLP_OP_WRITE | DLP_OP_CREATE;
+        ev.flags = 1;
+        let path = b"/home/zebra/aa.out";
+        ev.path[..path.len()].copy_from_slice(path);
+        let old = b"/home/zebra/old.out";
+        ev.old_path[..old.len()].copy_from_slice(old);
+        ev.comm[..4].copy_from_slice(b"bash");
+        ev
+    }
+
+    #[test]
+    fn maps_dlp_bpf_event_to_core_event() {
+        let ev = sample_event();
+        let out = dlp_bpf_event_to_event(&ev);
+        assert_eq!(out.channel, Channel::Fs);
+        assert_eq!(out.operation, Operation::Write);
+        assert_eq!(out.object.path.as_deref(), Some("/home/zebra/aa.out"));
+        assert_eq!(out.subject.pid, 100);
+        assert_eq!(out.subject.uid, 1000);
+        assert_eq!(
+            out.context.extra.get("source").map(String::as_str),
+            Some("dlp-bpf")
+        );
+        assert_eq!(
+            out.context.extra.get("old_path").map(String::as_str),
+            Some("/home/zebra/old.out")
+        );
+        assert!(out.context.tags.contains(&"created".to_string()));
+    }
+
+    #[test]
+    fn maps_rename_delete_read_ops() {
+        let mut ev = sample_event();
+        ev.op = DLP_OP_RENAME;
+        ev.flags = 0;
+        assert_eq!(dlp_bpf_event_to_event(&ev).operation, Operation::Rename);
+        ev.op = DLP_OP_DELETE;
+        assert_eq!(dlp_bpf_event_to_event(&ev).operation, Operation::Delete);
+        ev.op = DLP_OP_READ;
+        assert_eq!(dlp_bpf_event_to_event(&ev).operation, Operation::Read);
+    }
+}

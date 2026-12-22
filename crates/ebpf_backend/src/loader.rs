@@ -12,6 +12,8 @@ pub struct ModularLoader {
     pub net_bpf: Option<Bpf>,
     /// DNS 审计独立 BPF 对象（tc ingress）
     pub dns_bpf: Option<Bpf>,
+    /// 独立 DLP 文件采集器 BPF 对象（不依赖 file_agent/防篡改/勒索）
+    pub dlp_bpf: Option<Bpf>,
     /// DNS tc ingress link id — 退出时精确 detach
     dns_tc_attached: Option<SchedClassifierLinkId>,
     /// 已挂载的 XDP (程序名, link_id) — 退出时精确 detach
@@ -28,6 +30,7 @@ impl ModularLoader {
             proc_bpf: None,
             net_bpf: None,
             dns_bpf: None,
+            dlp_bpf: None,
             dns_tc_attached: None,
             xdp_attached: None,
             tc_attached: None,
@@ -85,6 +88,39 @@ impl ModularLoader {
             info!("[EbpfBackend]   发现程序: {}", name);
         }
         self.dns_bpf = Some(bpf);
+        Ok(())
+    }
+
+    pub fn load_dlp_agent(&mut self, path: &str) -> anyhow::Result<()> {
+        info!("[EbpfBackend] 📦 解析 ELF: dlp_agent.bpf.o");
+        let bpf = BpfLoader::new().load_file(path)?;
+        for (name, _prog) in bpf.programs() {
+            info!("[EbpfBackend]   发现程序: {}", name);
+        }
+        self.dlp_bpf = Some(bpf);
+        Ok(())
+    }
+
+    pub fn dlp_bpf_mut(&mut self) -> Option<&mut Bpf> {
+        self.dlp_bpf.as_mut()
+    }
+
+    /// 挂载独立 DLP 采集器的 LSM 钩子（不依赖 file_agent）。
+    pub fn attach_dlp_programs(&mut self) -> anyhow::Result<()> {
+        use aya::Btf;
+        let btf = Btf::from_sys_fs()?;
+        let bpf = self
+            .dlp_bpf
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("dlp agent not loaded"))?;
+        for (prog_name, hook) in [
+            ("dlp_file_open", "file_open"),
+            ("dlp_inode_unlink", "inode_unlink"),
+            ("dlp_inode_rename", "inode_rename"),
+        ] {
+            Self::attach_lsm_hook(bpf, prog_name, hook, &btf)?;
+            info!("[EbpfBackend] ✅ DLP LSM attached: {} ({})", hook, prog_name);
+        }
         Ok(())
     }
 

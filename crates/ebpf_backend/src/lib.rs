@@ -110,6 +110,8 @@ pub struct EbpfBackend {
     netlog_ringbuf: Arc<Mutex<Option<RingBuf<aya::maps::MapData>>>>,
     /// DNS 审计 ringbuf（dns_agent.bpf.o 的 dns_events）
     dns_ringbuf: Arc<Mutex<Option<RingBuf<aya::maps::MapData>>>>,
+    /// 独立 DLP 采集器 ringbuf（dlp_agent.bpf.o 的 dlp_events）
+    dlp_ringbuf: Arc<Mutex<Option<RingBuf<aya::maps::MapData>>>>,
     /// DNS 审计是否生效（对应 syslog_dns_switch / defense_switch bit12）。
     /// dns_agent 是否加载由 DNS_AGENT 决定，只有该开关为 true 时才采集上报。
     dns_audit_switch: AtomicBool,
@@ -714,6 +716,7 @@ impl EbpfBackend {
             net_ringbuf: Arc::new(Mutex::new(None)),
             netlog_ringbuf: Arc::new(Mutex::new(None)),
             dns_ringbuf: Arc::new(Mutex::new(None)),
+            dlp_ringbuf: Arc::new(Mutex::new(None)),
             dns_audit_switch: AtomicBool::new(dns_audit_switch),
             netlog_switch: AtomicU32::new(0),
             last_business_ports: Mutex::new(Vec::new()),
@@ -1888,6 +1891,151 @@ impl EbpfBackend {
                 */
                 if items.is_empty() {
                     std::thread::sleep(std::time::Duration::from_millis(500));
+                }
+            }
+        });
+    }
+
+    /// 加载并挂载独立 DLP 文件采集器（dlp_agent.bpf.c）。
+    ///
+    /// 与 file_agent / 防篡改 / 防勒索完全独立：由 [DLP] 开关直接控制。
+    pub fn setup_dlp_collector(
+        &self,
+        bpf_dir: &str,
+        config: &types::DlpBpfConfig,
+        watch_dirs: &[std::path::PathBuf],
+        exclude_dirs: &[std::path::PathBuf],
+    ) -> anyhow::Result<()> {
+        if !crate::capability::EbpfCapability::check().bpf_lsm_ok {
+            anyhow::bail!("BPF LSM 未启用，无法挂载 DLP 采集器");
+        }
+        let path = format!("{}/dlp_agent.bpf.o", bpf_dir);
+        if !Path::new(&path).exists() {
+            anyhow::bail!("{} 不存在", path);
+        }
+        let mut loader = self.loader.lock().unwrap();
+        if loader.dlp_bpf.is_none() {
+            loader.load_dlp_agent(&path)?;
+        }
+        loader.attach_dlp_programs()?;
+        let bpf = loader
+            .dlp_bpf_mut()
+            .ok_or_else(|| anyhow::anyhow!("dlp_agent 未加载"))?;
+
+        {
+            let map = bpf
+                .map_mut("dlp_config")
+                .ok_or_else(|| anyhow::anyhow!("dlp_config map 不存在"))?;
+            let mut arr: AyaArray<_, types::DlpBpfConfig> =
+                AyaArray::try_from(map)?;
+            arr.set(0u32, config, 0)?;
+        }
+
+        use std::os::linux::fs::MetadataExt;
+        {
+            let map = bpf
+                .map_mut("dlp_watch_dirs")
+                .ok_or_else(|| anyhow::anyhow!("dlp_watch_dirs map 不存在"))?;
+            let mut dirs: AyaHashMap<_, DirKey, types::DlpWatchDirVal> =
+                AyaHashMap::try_from(map)?;
+            for path in watch_dirs {
+                match std::fs::metadata(path) {
+                    Ok(md) if md.is_dir() => {
+                        let key = DirKey {
+                            dev: md.st_dev(),
+                            inode: md.st_ino(),
+                        };
+                        if let Err(e) = dirs.insert(
+                            key,
+                            types::DlpWatchDirVal {
+                                recursive: 1,
+                                reserved: [0; 3],
+                            },
+                            0,
+                        ) {
+                            warn!(
+                                "[EbpfBackend] DLP watch dir insert {} failed: {}",
+                                path.display(),
+                                e
+                            );
+                        } else {
+                            info!(
+                                "[EbpfBackend] DLP watch dir: {} dev={} inode={}",
+                                path.display(),
+                                key.dev,
+                                key.inode
+                            );
+                        }
+                    }
+                    Ok(_) => warn!(
+                        "[EbpfBackend] DLP watch path 不是目录，跳过: {}",
+                        path.display()
+                    ),
+                    Err(e) => warn!(
+                        "[EbpfBackend] DLP watch dir stat 失败: {}: {}",
+                        path.display(),
+                        e
+                    ),
+                }
+            }
+        }
+        {
+            let map = bpf
+                .map_mut("dlp_exclude_dirs")
+                .ok_or_else(|| anyhow::anyhow!("dlp_exclude_dirs map 不存在"))?;
+            let mut dirs: AyaHashMap<_, DirKey, u8> = AyaHashMap::try_from(map)?;
+            for path in exclude_dirs {
+                if let Ok(md) = std::fs::metadata(path) {
+                    if md.is_dir() {
+                        let key = DirKey {
+                            dev: md.st_dev(),
+                            inode: md.st_ino(),
+                        };
+                        let _ = dirs.insert(key, 1u8, 0);
+                    }
+                }
+            }
+        }
+        if let Some(map) = bpf.take_map("dlp_events") {
+            let rb = RingBuf::try_from(map)
+                .map_err(|e| anyhow::anyhow!("创建 dlp_events ringbuf 失败: {}", e))?;
+            *self.dlp_ringbuf.lock().unwrap() = Some(rb);
+        } else {
+            anyhow::bail!("dlp_events map 不存在");
+        }
+        info!(
+            "[EbpfBackend] ✅ 独立 DLP BPF 采集器已挂载（watch_all={} watch_dirs={} exclude_dirs={}）",
+            config.watch_all,
+            watch_dirs.len(),
+            exclude_dirs.len()
+        );
+        Ok(())
+    }
+
+    /// 启动独立 DLP 采集器 ringbuf 读取线程。
+    pub fn start_dlp_event_reader(self: &Arc<Self>) {
+        let rb = self.dlp_ringbuf.clone();
+        if rb.lock().unwrap().is_none() {
+            warn!("[EbpfBackend] DLP ringbuf 未就绪，跳过 DLP BPF reader");
+            return;
+        }
+        let backend = self.clone();
+        std::thread::spawn(move || {
+            info!("[EbpfBackend] DLP BPF 事件 ringbuf reader 已启动");
+            let event_size = std::mem::size_of::<dlp::DlpFileEvent>();
+            loop {
+                let items = Self::drain_ringbuf(&rb);
+                for data in &items {
+                    if data.len() < event_size {
+                        continue;
+                    }
+                    let ev: dlp::DlpFileEvent = unsafe {
+                        std::ptr::read_unaligned(data.as_ptr() as *const dlp::DlpFileEvent)
+                    };
+                    backend.emit_dlp_event(dlp::dlp_bpf_event_to_event(&ev));
+                }
+                if items.is_empty() {
+                    std::thread::sleep(Duration::from_millis(5));
                 }
             }
         });

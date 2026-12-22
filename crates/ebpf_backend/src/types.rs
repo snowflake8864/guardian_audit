@@ -524,3 +524,26 @@ pub struct ExtortProcKey {
 }
 
 unsafe impl aya::Pod for ExtortProcKey {}
+// --- 独立 DLP BPF 采集器 (dlp_agent.bpf.c) ---
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct DlpBpfConfig {
+    pub enabled: u8,
+    pub watch_all: u8,
+    pub ops_mask: u8,
+    pub pad: u8,
+    pub agent_tgid: u32,
+    pub dedup_ttl_ms: u32,
+}
+
+unsafe impl aya::Pod for DlpBpfConfig {}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct DlpWatchDirVal {
+    pub recursive: u8,
+    pub reserved: [u8; 3],
+}
+
+unsafe impl aya::Pod for DlpWatchDirVal {}
+
