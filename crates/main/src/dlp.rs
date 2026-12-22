@@ -23,6 +23,7 @@ use leakguard_agent::extract::TextFileExtractor;
 use leakguard_agent::pipeline::Pipeline;
 use leakguard_agent::responder::LocalResponder;
 use logging::{log_error, log_info, log_warn};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -172,6 +173,34 @@ impl DlpRuntime {
                                                         .map(|class| class.as_str())
                                                 })
                                                 .collect();
+                                            let path = event.object.path.as_deref().unwrap_or("-");
+                                            let policy = outcome
+                                                .decision
+                                                .policy_id
+                                                .as_ref()
+                                                .map(|id| id.as_str())
+                                                .unwrap_or("-");
+                                            for detection in &outcome.detections {
+                                                let class = detection
+                                                    .data_types
+                                                    .first()
+                                                    .map(|class| class.as_str())
+                                                    .unwrap_or("UNKNOWN");
+                                                println!(
+                                                    "[DLP] DETECT event={} path={} class={} confidence={:.2} masked={} risk={} action={:?} blocked={} policy={}",
+                                                    outcome.event_id,
+                                                    path,
+                                                    class,
+                                                    detection.confidence,
+                                                    detection.masked_value,
+                                                    outcome.risk.score,
+                                                    outcome.decision.action,
+                                                    outcome.outcome.blocked,
+                                                    policy
+                                                );
+                                            }
+                                            let mut stdout = std::io::stdout();
+                                            let _ = stdout.flush();
                                             log_info!(
                                                 "[LeakGuard] event={} path={:?} classes={:?} risk={} action={:?} blocked={} policy={:?}",
                                                 outcome.event_id,
