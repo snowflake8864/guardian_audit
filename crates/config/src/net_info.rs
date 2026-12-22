@@ -96,6 +96,8 @@ pub struct NetInfoConfig {
     pub grpc_svc: GrpcServices,
     // 系统组件开关
     pub system: SystemConfig,
+    // DLP 配置（[DLP] 段）
+    pub dlp: DlpConfig,
     // 后端模式: "driver" | "ebpf"
     pub backend_mode: String,
     // eBPF 模块开关: 控制加载哪些 .bpf.o（[EBPF] 段）
@@ -240,6 +242,148 @@ impl Default for SystemConfig {
             ntp_sync: true,             // 默认开，兼容旧版
         }
     }
+}
+
+/// DLP 运行模式，对应 [DLP] MODE：observe | protect | learn
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DlpMode {
+    Observe,
+    Protect,
+    Learn,
+}
+
+impl Default for DlpMode {
+    fn default() -> Self {
+        DlpMode::Observe
+    }
+}
+
+impl DlpMode {
+    pub fn parse(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "protect" => DlpMode::Protect,
+            "learn" => DlpMode::Learn,
+            _ => DlpMode::Observe,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            DlpMode::Observe => "observe",
+            DlpMode::Protect => "protect",
+            DlpMode::Learn => "learn",
+        }
+    }
+}
+
+/// 本地分类器触发条件，对应 [DLP] CLASSIFIER_TRIGGER
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DlpClassifierTrigger {
+    Always,
+    Egress,
+    SuspiciousEgress,
+}
+
+impl Default for DlpClassifierTrigger {
+    fn default() -> Self {
+        DlpClassifierTrigger::SuspiciousEgress
+    }
+}
+
+impl DlpClassifierTrigger {
+    pub fn parse(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "always" => DlpClassifierTrigger::Always,
+            "egress" => DlpClassifierTrigger::Egress,
+            _ => DlpClassifierTrigger::SuspiciousEgress,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            DlpClassifierTrigger::Always => "always",
+            DlpClassifierTrigger::Egress => "egress",
+            DlpClassifierTrigger::SuspiciousEgress => "suspicious_egress",
+        }
+    }
+}
+
+/// 终端数据防泄漏（LeakGuard DLP）配置，对应 ini 中的 [DLP] 段。
+/// 没有 [DLP] 段时使用默认值：启用 observe 模式、仅确定性规则、不加载 ONNX 分类器。
+#[derive(Debug, Clone)]
+pub struct DlpConfig {
+    pub enabled: bool,
+    pub mode: DlpMode,
+    pub max_file_bytes: u64,
+    pub policy_dir: Option<String>,
+    pub audit_path: Option<String>,
+    // 可选本地 ONNX 分类器
+    pub classifier_enabled: bool,
+    pub classifier_trigger: DlpClassifierTrigger,
+    pub min_rule_confidence: f32,
+    pub model_path: Option<String>,
+    pub vocab_path: Option<String>,
+    pub model_id: String,
+    pub model_version: String,
+    pub labels: Vec<String>,
+    pub ignore_labels: Vec<String>,
+    pub max_seq_len: usize,
+    pub confidence_threshold: f32,
+    pub lowercase: bool,
+}
+
+impl Default for DlpConfig {
+    fn default() -> Self {
+        DlpConfig {
+            enabled: true,
+            mode: DlpMode::Observe,
+            max_file_bytes: 25 * 1024 * 1024,
+            policy_dir: Some("/etc/leakguard/policies.d".to_string()),
+            audit_path: Some("/var/lib/leakguard/audit.jsonl".to_string()),
+            classifier_enabled: false,
+            classifier_trigger: DlpClassifierTrigger::SuspiciousEgress,
+            min_rule_confidence: 0.85,
+            model_path: None,
+            vocab_path: None,
+            model_id: "onnx-local".to_string(),
+            model_version: "1".to_string(),
+            labels: Vec::new(),
+            ignore_labels: vec![
+                "BENIGN".to_string(),
+                "SAFE".to_string(),
+                "NORMAL".to_string(),
+                "NON_SENSITIVE".to_string(),
+            ],
+            max_seq_len: 256,
+            confidence_threshold: 0.5,
+            lowercase: true,
+        }
+    }
+}
+
+fn parse_ini_bool(value: &str) -> bool {
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
+fn parse_ini_opt_string(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn parse_ini_csv(value: &str) -> Vec<String> {
+    value
+        .split(',')
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .map(str::to_string)
+        .collect()
 }
 
 enum NetRule<'a> {
@@ -895,6 +1039,81 @@ impl NetInfoConfig {
             config.system.ntp_sync = matches!(value.trim(), "1");
         }
 
+        // [DLP] — 终端数据防泄漏（LeakGuard）配置
+        if let Some(value) = ini.get("DLP", "ENABLED") {
+            config.dlp.enabled = parse_ini_bool(&value);
+        }
+        if let Some(value) = ini.get("DLP", "MODE") {
+            config.dlp.mode = DlpMode::parse(&value);
+        }
+        if let Some(value) = ini.get("DLP", "MAX_FILE_BYTES") {
+            if let Ok(bytes) = value.trim().parse::<u64>() {
+                if bytes > 0 {
+                    config.dlp.max_file_bytes = bytes;
+                }
+            }
+        }
+        if let Some(value) = ini.get("DLP", "POLICY_DIR") {
+            config.dlp.policy_dir = parse_ini_opt_string(&value);
+        }
+        if let Some(value) = ini.get("DLP", "AUDIT_PATH") {
+            config.dlp.audit_path = parse_ini_opt_string(&value);
+        }
+        if let Some(value) = ini.get("DLP", "CLASSIFIER_ENABLED") {
+            config.dlp.classifier_enabled = parse_ini_bool(&value);
+        }
+        if let Some(value) = ini.get("DLP", "CLASSIFIER_TRIGGER") {
+            config.dlp.classifier_trigger = DlpClassifierTrigger::parse(&value);
+        }
+        if let Some(value) = ini.get("DLP", "MIN_RULE_CONFIDENCE") {
+            if let Ok(conf) = value.trim().parse::<f32>() {
+                if conf.is_finite() && (0.0..=1.0).contains(&conf) {
+                    config.dlp.min_rule_confidence = conf;
+                }
+            }
+        }
+        if let Some(value) = ini.get("DLP", "MODEL_PATH") {
+            config.dlp.model_path = parse_ini_opt_string(&value);
+        }
+        if let Some(value) = ini.get("DLP", "VOCAB_PATH") {
+            config.dlp.vocab_path = parse_ini_opt_string(&value);
+        }
+        if let Some(value) = ini.get("DLP", "MODEL_ID") {
+            let trimmed = value.trim();
+            if !trimmed.is_empty() {
+                config.dlp.model_id = trimmed.to_string();
+            }
+        }
+        if let Some(value) = ini.get("DLP", "MODEL_VERSION") {
+            let trimmed = value.trim();
+            if !trimmed.is_empty() {
+                config.dlp.model_version = trimmed.to_string();
+            }
+        }
+        if let Some(value) = ini.get("DLP", "LABELS") {
+            config.dlp.labels = parse_ini_csv(&value);
+        }
+        if let Some(value) = ini.get("DLP", "IGNORE_LABELS") {
+            config.dlp.ignore_labels = parse_ini_csv(&value);
+        }
+        if let Some(value) = ini.get("DLP", "MAX_SEQ_LEN") {
+            if let Ok(len) = value.trim().parse::<usize>() {
+                if len >= 2 {
+                    config.dlp.max_seq_len = len;
+                }
+            }
+        }
+        if let Some(value) = ini.get("DLP", "CONFIDENCE_THRESHOLD") {
+            if let Ok(conf) = value.trim().parse::<f32>() {
+                if conf.is_finite() && (0.0..=1.0).contains(&conf) {
+                    config.dlp.confidence_threshold = conf;
+                }
+            }
+        }
+        if let Some(value) = ini.get("DLP", "LOWERCASE") {
+            config.dlp.lowercase = parse_ini_bool(&value);
+        }
+
         config
     }
 
@@ -1062,6 +1281,58 @@ impl NetInfoConfig {
         writeln!(file, "CONNECTIVITY_PROBE={}", self.system.connectivity_probe as u8)?;
         writeln!(file, "NTP_SYNC={}", self.system.ntp_sync as u8)?;
 
+        // [DLP] 段 — LeakGuard 终端数据防泄漏配置
+        writeln!(file, "[DLP]")?;
+        writeln!(file, "ENABLED={}", self.dlp.enabled as u8)?;
+        writeln!(file, "MODE={}", self.dlp.mode.as_str())?;
+        writeln!(file, "MAX_FILE_BYTES={}", self.dlp.max_file_bytes)?;
+        writeln!(
+            file,
+            "POLICY_DIR={}",
+            self.dlp.policy_dir.as_deref().unwrap_or("")
+        )?;
+        writeln!(
+            file,
+            "AUDIT_PATH={}",
+            self.dlp.audit_path.as_deref().unwrap_or("")
+        )?;
+        writeln!(
+            file,
+            "CLASSIFIER_ENABLED={}",
+            self.dlp.classifier_enabled as u8
+        )?;
+        writeln!(
+            file,
+            "CLASSIFIER_TRIGGER={}",
+            self.dlp.classifier_trigger.as_str()
+        )?;
+        writeln!(
+            file,
+            "MIN_RULE_CONFIDENCE={}",
+            self.dlp.min_rule_confidence
+        )?;
+        writeln!(
+            file,
+            "MODEL_PATH={}",
+            self.dlp.model_path.as_deref().unwrap_or("")
+        )?;
+        writeln!(
+            file,
+            "VOCAB_PATH={}",
+            self.dlp.vocab_path.as_deref().unwrap_or("")
+        )?;
+        writeln!(file, "MODEL_ID={}", self.dlp.model_id)?;
+        writeln!(file, "MODEL_VERSION={}", self.dlp.model_version)?;
+        writeln!(file, "LABELS={}", self.dlp.labels.join(","))?;
+        writeln!(file, "IGNORE_LABELS={}", self.dlp.ignore_labels.join(","))?;
+        writeln!(file, "MAX_SEQ_LEN={}", self.dlp.max_seq_len)?;
+        writeln!(
+            file,
+            "CONFIDENCE_THRESHOLD={}",
+            self.dlp.confidence_threshold
+        )?;
+        writeln!(file, "LOWERCASE={}", self.dlp.lowercase as u8)?;
+
         Ok(())
     }
 
@@ -1177,6 +1448,130 @@ impl NetInfoConfig {
         } else {
             None
         }
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_ini_path(tag: &str) -> std::path::PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        std::env::temp_dir().join(format!(
+            "guardian_audit_net_info_{}_{}_{}.ini",
+            tag,
+            std::process::id(),
+            nanos
+        ))
+    }
+
+    #[test]
+    fn parses_dlp_section_from_ini() {
+        let path = temp_ini_path("parse");
+        fs::write(
+            &path,
+            r#"[DLP]
+ENABLED=1
+MODE=protect
+MAX_FILE_BYTES=4096
+POLICY_DIR=/tmp/policies
+AUDIT_PATH=/tmp/audit.jsonl
+CLASSIFIER_ENABLED=1
+CLASSIFIER_TRIGGER=egress
+MIN_RULE_CONFIDENCE=0.9
+MODEL_PATH=/tmp/model.onnx
+VOCAB_PATH=/tmp/vocab.txt
+MODEL_ID=tiny-onnx
+MODEL_VERSION=2
+LABELS=BENIGN,BANK_CARD,CN_ID_CARD
+IGNORE_LABELS=BENIGN,SAFE
+MAX_SEQ_LEN=64
+CONFIDENCE_THRESHOLD=0.7
+LOWERCASE=0
+"#,
+        )
+        .unwrap();
+        let mut ini = Ini::new();
+        ini.load(&path).unwrap();
+        let config = NetInfoConfig::from_ini(&ini);
+        let _ = fs::remove_file(&path);
+
+        assert!(config.dlp.enabled);
+        assert_eq!(config.dlp.mode, DlpMode::Protect);
+        assert_eq!(config.dlp.max_file_bytes, 4096);
+        assert_eq!(config.dlp.policy_dir.as_deref(), Some("/tmp/policies"));
+        assert_eq!(config.dlp.audit_path.as_deref(), Some("/tmp/audit.jsonl"));
+        assert!(config.dlp.classifier_enabled);
+        assert_eq!(config.dlp.classifier_trigger, DlpClassifierTrigger::Egress);
+        assert_eq!(config.dlp.min_rule_confidence, 0.9);
+        assert_eq!(config.dlp.model_path.as_deref(), Some("/tmp/model.onnx"));
+        assert_eq!(config.dlp.vocab_path.as_deref(), Some("/tmp/vocab.txt"));
+        assert_eq!(config.dlp.model_id, "tiny-onnx");
+        assert_eq!(config.dlp.model_version, "2");
+        assert_eq!(
+            config.dlp.labels,
+            vec!["BENIGN", "BANK_CARD", "CN_ID_CARD"]
+        );
+        assert_eq!(config.dlp.ignore_labels, vec!["BENIGN", "SAFE"]);
+        assert_eq!(config.dlp.max_seq_len, 64);
+        assert_eq!(config.dlp.confidence_threshold, 0.7);
+        assert!(!config.dlp.lowercase);
+    }
+
+    #[test]
+    fn default_dlp_section_and_to_ini_roundtrip() {
+        let mut config = NetInfoConfig::default();
+        assert!(config.dlp.enabled);
+        assert_eq!(config.dlp.mode, DlpMode::Observe);
+        assert_eq!(config.dlp.audit_path.as_deref(), Some("/var/lib/leakguard/audit.jsonl"));
+        assert_eq!(config.dlp.ignore_labels.len(), 4);
+
+        config.dlp.enabled = true;
+        config.dlp.mode = DlpMode::Learn;
+        config.dlp.classifier_enabled = true;
+        config.dlp.classifier_trigger = DlpClassifierTrigger::Always;
+        config.dlp.model_path = Some("/opt/osec/models/classifier.onnx".to_string());
+        config.dlp.vocab_path = Some("/opt/osec/models/vocab.txt".to_string());
+        config.dlp.labels = vec!["BENIGN".to_string(), "SECRET_DATA".to_string()];
+        config.dlp.ignore_labels = vec!["BENIGN".to_string()];
+        config.dlp.max_seq_len = 128;
+        config.dlp.confidence_threshold = 0.65;
+        config.dlp.lowercase = false;
+
+        let path = temp_ini_path("roundtrip");
+        config.to_ini(path.to_str().unwrap()).unwrap();
+        let raw = fs::read_to_string(&path).unwrap();
+        assert!(raw.contains("[DLP]"));
+        assert!(raw.contains("MODE=learn"));
+
+        let mut ini = Ini::new();
+        ini.load(&path).unwrap();
+        let loaded = NetInfoConfig::from_ini(&ini);
+        let _ = fs::remove_file(&path);
+
+        assert!(loaded.dlp.enabled);
+        assert_eq!(loaded.dlp.mode, DlpMode::Learn);
+        assert!(loaded.dlp.classifier_enabled);
+        assert_eq!(loaded.dlp.classifier_trigger, DlpClassifierTrigger::Always);
+        assert_eq!(
+            loaded.dlp.model_path.as_deref(),
+            Some("/opt/osec/models/classifier.onnx")
+        );
+        assert_eq!(
+            loaded.dlp.vocab_path.as_deref(),
+            Some("/opt/osec/models/vocab.txt")
+        );
+        assert_eq!(loaded.dlp.labels, vec!["BENIGN", "SECRET_DATA"]);
+        assert_eq!(loaded.dlp.ignore_labels, vec!["BENIGN"]);
+        assert_eq!(loaded.dlp.max_seq_len, 128);
+        assert_eq!(loaded.dlp.confidence_threshold, 0.65);
+        assert!(!loaded.dlp.lowercase);
     }
 }
 

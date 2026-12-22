@@ -999,9 +999,13 @@ async fn main() -> std::io::Result<()> {
         Arc::clone(&dlp_ebpf_adapter),
         Arc::clone(&dlp_driver_adapter),
     ) {
-        Ok(runtime) => {
+        Ok(Some(runtime)) => {
             log_info!("[LeakGuard] DLP 事件消费循环已启动 (backend={:?})", dlp_backend_kind);
             Some(runtime)
+        }
+        Ok(None) => {
+            log_info!("[LeakGuard] DLP 已禁用 ([DLP] ENABLED=0)，不启动事件消费循环");
+            None
         }
         Err(e) => {
             log_error!("[LeakGuard] DLP 启动失败（不影响现有 Agent）: {}", e);

@@ -8,10 +8,17 @@ use lg_audit::AuditChain;
 use lg_backend::legacy::LegacyDriverAdapter;
 use lg_backend::manager::BackendManager;
 use lg_backend::legacy::LegacyEbpfAdapter;
-use lg_core::{BackendKind, CaptureBackend, ClassifierGate, ContentClassifier, Extractor, Hook};
+use config::net_info::{DlpClassifierTrigger, DlpConfig, DlpMode};
+use lg_core::{
+    BackendKind, CaptureBackend, ClassifierGate, ClassifierTrigger, ContentClassifier, Extractor,
+    Hook,
+};
 use lg_detect::DetectionEngine;
 use lg_policy::{load_policy_dir, DefaultPolicyEngine};
-use leakguard_agent::config::AgentConfig;
+use leakguard_agent::config::{
+    AgentConfig, AgentSection, AuditSection, ClassifierSection, DetectSection, PolicySection,
+    RunMode,
+};
 use leakguard_agent::extract::TextFileExtractor;
 use leakguard_agent::pipeline::Pipeline;
 use leakguard_agent::responder::LocalResponder;
@@ -22,7 +29,6 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-const DEFAULT_CONFIG_PATH: &str = "/etc/leakguard/config.toml";
 const DEFAULT_AUDIT_PATH: &str = "/var/lib/leakguard/audit.jsonl";
 
 pub struct DlpRuntime {
@@ -31,12 +37,31 @@ pub struct DlpRuntime {
 }
 
 impl DlpRuntime {
+    /// Start the DLP consumer loop using [DLP] from /opt/osec/net_info.ini.
+    ///
+    /// Returns Ok(None) when [DLP] ENABLED=0 so MagicArmor_0 keeps running
+    /// without a DLP thread.
     pub fn start(
         backend_kind: BackendKind,
         ebpf_adapter: Arc<LegacyEbpfAdapter>,
         driver_adapter: Arc<LegacyDriverAdapter>,
-    ) -> Result<Self, String> {
-        let config = load_config()?;
+    ) -> Result<Option<Self>, String> {
+        let dlp_config = config::net_info::NETINFO_CONFIG
+            .lock()
+            .map_err(|_| "net_info.ini config lock poisoned".to_string())?
+            .dlp
+            .clone();
+        if !dlp_config.enabled {
+            log_info!("[LeakGuard] DLP disabled by [DLP] ENABLED=0 in net_info.ini");
+            return Ok(None);
+        }
+        log_info!(
+            "[LeakGuard] DLP config from net_info.ini [DLP]: mode={} classifier_enabled={} trigger={}",
+            dlp_config.mode.as_str(),
+            dlp_config.classifier_enabled,
+            dlp_config.classifier_trigger.as_str()
+        );
+        let config = agent_config_from_dlp(&dlp_config)?;
 
         let backends: Vec<Arc<dyn CaptureBackend>> = match backend_kind {
             BackendKind::Bpf => vec![ebpf_adapter as Arc<dyn CaptureBackend>],
@@ -52,7 +77,7 @@ impl DlpRuntime {
             Hook::SocketSendmsg,
             Hook::TaskKill,
         ];
-        Self::start_with_manager(manager, config, &hooks)
+        Self::start_with_manager(manager, config, &hooks).map(Some)
     }
 
     fn start_with_manager(
@@ -194,21 +219,47 @@ impl DlpRuntime {
     }
 }
 
-fn load_config() -> Result<AgentConfig, String> {
-    let path = std::env::var("LEAKGUARD_CONFIG")
-        .ok()
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_CONFIG_PATH));
-    if path.exists() {
-        AgentConfig::load(&path).map_err(|e| e.to_string())
-    } else {
-        log_info!(
-            "[LeakGuard] config {} not found, using observe defaults",
-            path.display()
-        );
-        Ok(AgentConfig::default())
-    }
+/// Map the flat [DLP] section in net_info.ini into the agent pipeline config.
+fn agent_config_from_dlp(dlp: &DlpConfig) -> Result<AgentConfig, String> {
+    let mode = match dlp.mode {
+        DlpMode::Observe => RunMode::Observe,
+        DlpMode::Protect => RunMode::Protect,
+        DlpMode::Learn => RunMode::Learn,
+    };
+    let trigger = match dlp.classifier_trigger {
+        DlpClassifierTrigger::Always => ClassifierTrigger::Always,
+        DlpClassifierTrigger::Egress => ClassifierTrigger::Egress,
+        DlpClassifierTrigger::SuspiciousEgress => ClassifierTrigger::SuspiciousEgress,
+    };
+    Ok(AgentConfig {
+        agent: AgentSection {
+            mode,
+            host: None,
+        },
+        detect: DetectSection {
+            max_file_bytes: dlp.max_file_bytes,
+        },
+        policy: PolicySection {
+            dir: dlp.policy_dir.clone(),
+        },
+        audit: AuditSection {
+            path: dlp.audit_path.clone(),
+        },
+        classifier: ClassifierSection {
+            enabled: dlp.classifier_enabled,
+            trigger,
+            min_rule_confidence: dlp.min_rule_confidence,
+            model_path: dlp.model_path.clone(),
+            vocab_path: dlp.vocab_path.clone(),
+            model_id: dlp.model_id.clone(),
+            model_version: dlp.model_version.clone(),
+            labels: dlp.labels.clone(),
+            ignore_labels: dlp.ignore_labels.clone(),
+            max_seq_len: dlp.max_seq_len,
+            confidence_threshold: dlp.confidence_threshold,
+            lowercase: dlp.lowercase,
+        },
+    })
 }
 
 fn build_policy_engine(config: &AgentConfig) -> Result<DefaultPolicyEngine, String> {
@@ -551,5 +602,45 @@ ignore_labels = ["BENIGN"]
         assert!(audit_text.contains("SECRET_DATA"), "audit: {audit_text}");
         assert!(audit_text.contains("tiny-onnx:v1"), "audit: {audit_text}");
         assert_eq!(lg_audit::verify_chain(&audit).unwrap().records, 1);
+    }
+
+    #[test]
+    fn maps_net_info_dlp_config_into_agent_config() {
+        let dlp = DlpConfig {
+            enabled: true,
+            mode: DlpMode::Protect,
+            max_file_bytes: 4096,
+            policy_dir: Some("/tmp/policies".to_string()),
+            audit_path: Some("/tmp/audit.jsonl".to_string()),
+            classifier_enabled: true,
+            classifier_trigger: DlpClassifierTrigger::Egress,
+            min_rule_confidence: 0.9,
+            model_path: Some("/tmp/model.onnx".to_string()),
+            vocab_path: Some("/tmp/vocab.txt".to_string()),
+            model_id: "tiny-onnx".to_string(),
+            model_version: "2".to_string(),
+            labels: vec!["BENIGN".to_string(), "BANK_CARD".to_string()],
+            ignore_labels: vec!["BENIGN".to_string()],
+            max_seq_len: 64,
+            confidence_threshold: 0.7,
+            lowercase: false,
+        };
+        let agent = agent_config_from_dlp(&dlp).unwrap();
+        assert_eq!(agent.agent.mode, RunMode::Protect);
+        assert_eq!(agent.detect.max_file_bytes, 4096);
+        assert_eq!(agent.policy.dir.as_deref(), Some("/tmp/policies"));
+        assert_eq!(agent.audit.path.as_deref(), Some("/tmp/audit.jsonl"));
+        assert!(agent.classifier.enabled);
+        assert_eq!(agent.classifier.trigger, ClassifierTrigger::Egress);
+        assert_eq!(agent.classifier.min_rule_confidence, 0.9);
+        assert_eq!(agent.classifier.model_path.as_deref(), Some("/tmp/model.onnx"));
+        assert_eq!(agent.classifier.vocab_path.as_deref(), Some("/tmp/vocab.txt"));
+        assert_eq!(agent.classifier.model_id, "tiny-onnx");
+        assert_eq!(agent.classifier.model_version, "2");
+        assert_eq!(agent.classifier.labels, vec!["BENIGN", "BANK_CARD"]);
+        assert_eq!(agent.classifier.ignore_labels, vec!["BENIGN"]);
+        assert_eq!(agent.classifier.max_seq_len, 64);
+        assert_eq!(agent.classifier.confidence_threshold, 0.7);
+        assert!(!agent.classifier.lowercase);
     }
 }
