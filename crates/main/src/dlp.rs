@@ -10,8 +10,8 @@ use lg_backend::manager::BackendManager;
 use lg_backend::legacy::LegacyEbpfAdapter;
 use config::net_info::{DlpClassifierTrigger, DlpConfig, DlpMode};
 use lg_core::{
-    BackendKind, CaptureBackend, ClassifierGate, ClassifierTrigger, ContentClassifier, Extractor,
-    Hook,
+    BackendKind, CaptureBackend, Channel, ClassifierGate, ClassifierTrigger, ContentClassifier,
+    Detection, Event, Extractor, Hook, Operation,
 };
 use lg_detect::DetectionEngine;
 use lg_policy::{load_policy_dir, DefaultPolicyEngine};
@@ -150,6 +150,7 @@ impl DlpRuntime {
                 )
                 .with_classifier(classifier.as_deref())
                 .with_classifier_gate(classifier_gate);
+                let mut lifecycle = LifecycleTracker::new();
                 while !stop_thread.load(Ordering::SeqCst) {
                     match manager.poll_events(64) {
                         Ok(events) if events.is_empty() => {
@@ -160,6 +161,8 @@ impl DlpRuntime {
                                 if !extractor.supports(&event.content) {
                                     continue;
                                 }
+                                let known_sensitive = lifecycle.is_known(&event);
+                                let (stage, egress) = lifecycle_stage(&event);
                                 match pipeline.process(&event) {
                                     Ok(outcome) => {
                                         if !outcome.detections.is_empty() {
@@ -186,34 +189,63 @@ impl DlpRuntime {
                                                     .first()
                                                     .map(|class| class.as_str())
                                                     .unwrap_or("UNKNOWN");
+                                                let (source, rule, model) = detection_source(detection);
                                                 println!(
-                                                    "[DLP] DETECT event={} path={} class={} confidence={:.2} masked={} risk={} action={:?} blocked={} policy={}",
+                                                    "[DLP] DETECT event={} path={} stage={} egress={} class={} confidence={:.2} masked={} risk={} action={:?} blocked={} policy={} source={} rule={} model={}",
                                                     outcome.event_id,
                                                     path,
+                                                    stage,
+                                                    egress,
                                                     class,
                                                     detection.confidence,
                                                     detection.masked_value,
                                                     outcome.risk.score,
                                                     outcome.decision.action,
                                                     outcome.outcome.blocked,
-                                                    policy
+                                                    policy,
+                                                    source,
+                                                    rule,
+                                                    model
                                                 );
                                             }
+                                            let lifecycle_line = lifecycle.record(&event);
+                                            println!("{}", lifecycle_line);
                                             let mut stdout = std::io::stdout();
                                             let _ = stdout.flush();
                                             log_info!(
-                                                "[LeakGuard] event={} path={:?} classes={:?} risk={} action={:?} blocked={} policy={:?}",
+                                                "[LeakGuard] event={} path={:?} stage={} egress={} classes={:?} risk={} action={:?} blocked={} policy={:?}",
                                                 outcome.event_id,
                                                 event.object.path,
+                                                stage,
+                                                egress,
                                                 classes,
                                                 outcome.risk.score,
                                                 outcome.decision.action,
                                                 outcome.outcome.blocked,
                                                 outcome.decision.policy_id
                                             );
+                                        } else if known_sensitive
+                                            && (egress
+                                                || lifecycle.last_stage(&event).as_deref()
+                                                    != Some(stage.as_str()))
+                                        {
+                                            let lifecycle_line = lifecycle.record(&event);
+                                            println!("{}", lifecycle_line);
+                                            let mut stdout = std::io::stdout();
+                                            let _ = stdout.flush();
                                         }
                                     }
                                     Err(error) => {
+                                        if known_sensitive
+                                            && (egress
+                                                || lifecycle.last_stage(&event).as_deref()
+                                                    != Some(stage.as_str()))
+                                        {
+                                            let lifecycle_line = lifecycle.record(&event);
+                                            println!("{}", lifecycle_line);
+                                            let mut stdout = std::io::stdout();
+                                            let _ = stdout.flush();
+                                        }
                                         log_error!(
                                             "[LeakGuard] process event={} failed: {}",
                                             event.id,
@@ -245,6 +277,182 @@ impl DlpRuntime {
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
+    }
+}
+
+/// Extract the source kind (rule/model), rule id and model version from a
+/// Detection's evidence for console output.
+fn detection_source(detection: &Detection) -> (&'static str, String, String) {
+    let (rule, model) = match detection.evidence.first() {
+        Some(evidence) => (
+            evidence.rule_id.clone(),
+            evidence.model_version.clone(),
+        ),
+        None => ("unknown".to_string(), None),
+    };
+    let source = if model.is_some() || rule.starts_with("onnx") {
+        "model"
+    } else {
+        "rule"
+    };
+    let model = model.unwrap_or_else(|| "-".to_string());
+    (source, rule, model)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct AssetKey {
+    dev: Option<String>,
+    inode: Option<u64>,
+    path: Option<String>,
+}
+
+impl AssetKey {
+    fn label(&self) -> String {
+        if let Some(inode) = self.inode {
+            format!("{}:{}", self.dev.as_deref().unwrap_or("?"), inode)
+        } else {
+            format!("path:{}", self.path.as_deref().unwrap_or("-"))
+        }
+    }
+}
+
+fn asset_key(event: &Event) -> AssetKey {
+    if let Some(inode) = event.object.inode {
+        AssetKey {
+            dev: event.object.device.clone(),
+            inode: Some(inode),
+            path: None,
+        }
+    } else {
+        AssetKey {
+            dev: None,
+            inode: None,
+            path: event
+                .object
+                .path
+                .clone()
+                .or_else(|| event.content.path.clone()),
+        }
+    }
+}
+
+fn op_label(operation: Operation) -> &'static str {
+    match operation {
+        Operation::Open => "open",
+        Operation::Read => "read",
+        Operation::Write => "write",
+        Operation::Copy => "copy",
+        Operation::Delete => "delete",
+        Operation::Rename => "rename",
+        Operation::Download => "download",
+        Operation::Upload => "upload",
+        Operation::Print => "print",
+        Operation::Paste => "paste",
+        Operation::Connect => "connect",
+        Operation::Exec => "exec",
+        Operation::Other => "other",
+    }
+}
+
+/// Map an event to a lifecycle stage label and whether it is egress/external.
+fn lifecycle_stage(event: &Event) -> (String, bool) {
+    match event.channel {
+        Channel::Fs => {
+            let created = event.context.tags.iter().any(|tag| tag == "created");
+            let stage = match event.operation {
+                Operation::Write if created => "create",
+                Operation::Open | Operation::Read => "read",
+                other => op_label(other),
+            };
+            let egress = matches!(event.operation, Operation::Upload | Operation::Copy);
+            (stage.to_string(), egress)
+        }
+        Channel::Network => {
+            let inbound = event.context.tags.iter().any(|tag| tag == "network_inbound");
+            let stage = match event.operation {
+                Operation::Connect => "network_connect",
+                Operation::Upload => "network_upload",
+                _ => "network",
+            };
+            (stage.to_string(), !inbound)
+        }
+        Channel::Usb => (format!("usb_{}", op_label(event.operation)), true),
+        Channel::Clipboard => (format!("clipboard_{}", op_label(event.operation)), true),
+        Channel::Print => ("print".to_string(), true),
+        Channel::Ui => (format!("ui_{}", op_label(event.operation)), true),
+    }
+}
+
+#[derive(Debug, Clone)]
+struct LifecycleEntry {
+    path: Option<String>,
+    first_seen_ms: u64,
+    last_seen_ms: u64,
+    stages: Vec<String>,
+    egress: bool,
+    events: u32,
+}
+
+pub(crate) struct LifecycleTracker {
+    entries: std::collections::BTreeMap<AssetKey, LifecycleEntry>,
+}
+
+impl LifecycleTracker {
+    pub(crate) fn new() -> Self {
+        Self {
+            entries: std::collections::BTreeMap::new(),
+        }
+    }
+
+    pub(crate) fn is_known(&self, event: &Event) -> bool {
+        self.entries.contains_key(&asset_key(event))
+    }
+
+    pub(crate) fn last_stage(&self, event: &Event) -> Option<String> {
+        self.entries
+            .get(&asset_key(event))
+            .and_then(|entry| entry.stages.last().cloned())
+    }
+
+    pub(crate) fn record(&mut self, event: &Event) -> String {
+        let key = asset_key(event);
+        let (stage, egress) = lifecycle_stage(event);
+        let path = event
+            .object
+            .path
+            .clone()
+            .or_else(|| event.content.path.clone());
+        let entry = self.entries.entry(key.clone()).or_insert_with(|| LifecycleEntry {
+            path: path.clone(),
+            first_seen_ms: event.ts_millis,
+            last_seen_ms: event.ts_millis,
+            stages: Vec::new(),
+            egress: false,
+            events: 0,
+        });
+        if path.is_some() {
+            entry.path = path;
+        }
+        entry.last_seen_ms = event.ts_millis;
+        entry.events = entry.events.saturating_add(1);
+        if entry.stages.len() >= 64 {
+            entry.stages.remove(0);
+        }
+        entry.stages.push(stage.clone());
+        if egress {
+            entry.egress = true;
+        }
+        format!(
+            "[DLP] LIFECYCLE asset={} path={} stage={} egress={} stages={} events={} first_seen_ms={} last_seen_ms={}",
+            key.label(),
+            entry.path.as_deref().unwrap_or("-"),
+            stage,
+            egress,
+            entry.stages.join(">"),
+            entry.events,
+            entry.first_seen_ms,
+            entry.last_seen_ms
+        )
     }
 }
 
