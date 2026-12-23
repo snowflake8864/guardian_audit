@@ -52,7 +52,35 @@ fn cleanup_all_service_files_sync(service_name: &str) {
 pub enum AgentCommand {
     Update,
     Uninstall,
+    RestartOsec,
     Unknown(String),
+}
+
+/// 升级完成后重启 osec.service（MagicArmor_0），
+/// 其启动时会读取 /tmp/kysec_upgrade_pending 完成加白与 KYSEC 自保恢复。
+async fn restart_osec_service() -> Result<(), String> {
+    if is_systemd_available() {
+        let status = Command::new("systemctl")
+            .args(["restart", "osec.service"])
+            .status()
+            .await
+            .map_err(|e| format!("systemctl restart osec.service 失败: {}", e))?;
+        if !status.success() {
+            return Err(format!("systemctl restart osec.service 退出码: {:?}", status.code()));
+        }
+        log_info!("[agent_manager] osec.service 已重启");
+    } else {
+        let status = Command::new("service")
+            .args(["osec", "restart"])
+            .status()
+            .await
+            .map_err(|e| format!("service osec restart 失败: {}", e))?;
+        if !status.success() {
+            return Err(format!("service osec restart 退出码: {:?}", status.code()));
+        }
+        log_info!("[agent_manager] osec 服务已重启");
+    }
+    Ok(())
 }
 
 pub async fn run_agent_manager(mut cmd_rx: Receiver<AgentCommand>) {
@@ -83,8 +111,17 @@ pub async fn run_agent_manager(mut cmd_rx: Receiver<AgentCommand>) {
                             log_info!("[agent_manager]   - {:?}", s.file_name());
                         }
                         run_scripts_and_cleanup(scripts, "/tmp/osec_update").await;
+                        if let Err(e) = restart_osec_service().await {
+                            log_error!("[agent_manager] 升级后重启 osec.service 失败: {}", e);
+                        }
                     }
                 });
+            }
+            AgentCommand::RestartOsec => {
+                log_info!("[agent_manager] === Received 'restart_osec' ===");
+                if let Err(e) = restart_osec_service().await {
+                    log_error!("[agent_manager] 重启 osec.service 失败: {}", e);
+                }
             }
             AgentCommand::Uninstall => {
                 log_info!("[agent_manager] === Received 'uninstall' ===");

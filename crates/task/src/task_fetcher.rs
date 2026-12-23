@@ -41,7 +41,7 @@ use std::fs::Permissions;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use grpc_gateway::agent_mode::{notify_network_failure, set_online};
+use grpc_gateway::agent_mode::{notify_network_failure, set_online, set_antivirus_engine_upgrade_status};
 use std::sync::OnceLock;
 use grpc_gateway::notify::{notify_policy_change, init_local_task_rx};
 use grpc_gateway::policy_watch::PolicyChangeType;
@@ -134,6 +134,7 @@ enum TaskTypeEnum {
     TaskSystemBackup = 38,
     TaskSystemRollback = 39,
     TaskNtpSyncAt = 40,
+    TaskAntivirusEngineUpgrade = 41,
 }
 #[allow(dead_code)]
 enum NetRule<'a> {
@@ -555,6 +556,8 @@ impl TaskFetcher {
         api_interface.insert("getNtpConf".to_string(), "v1/getNtpConf".to_string());
         api_interface.insert("getdraw".to_string(), "v1/getdraw".to_string());
         api_interface.insert("uploaddraw".to_string(), "v1/uploaddraw".to_string());
+        api_interface.insert("antiEngine_upgrade".to_string(), "v1/antiEngine/download".to_string());
+        api_interface.insert("antiEngine_progress".to_string(), "v1/antiEngine/progress".to_string());
         let net_client = NetClient::new(
             Some(base_url.to_string()),
             true,
@@ -1033,6 +1036,7 @@ pub async fn run(
     // Initialize local task channel (for offline gRPC task submissions)
     let mut local_task_rx = init_local_task_rx();
     let mut local_upgrade_rx = grpc_gateway::notify::init_local_upgrade_rx();
+    let mut local_antivirus_upgrade_rx = grpc_gateway::notify::init_local_antivirus_upgrade_rx();
 
     loop {
         let new_cron_time = {
@@ -1118,6 +1122,14 @@ pub async fn run(
                     log_info!("[本地升级] 失败: {}", e);
                 }
             }
+            // Local antivirus engine upgrade trigger (from gRPC TriggerLocalAntivirusEngineUpgrade)
+            Some(zip_path) = local_antivirus_upgrade_rx.recv() => {
+                let arg = if zip_path.is_empty() { None } else { Some(zip_path) };
+                log_info!("[本地引擎升级] 收到 gRPC 触发，zip_path={:?}", arg);
+                if let Err(e) = task_fetcher.task_antivirus_engine_upgrade_from_local(arg).await {
+                    log_info!("[本地引擎升级] 失败: {}", e);
+                }
+            }
         }
     }
 }
@@ -1157,6 +1169,7 @@ async fn handle_task(&mut self, task_type: TaskTypeEnum) -> Result<(), String> {
         TaskTypeEnum::TaskSystemBackup => self.task_get_system_backups(38).await,
         TaskTypeEnum::TaskSystemRollback => self.task_system_rollback(39).await,
         TaskTypeEnum::TaskNtpSyncAt => self.task_ntp_sync(40).await,
+        TaskTypeEnum::TaskAntivirusEngineUpgrade => self.task_antivirus_engine_upgrade(41).await,
         _ => Err("Unknown task type".to_string()),
     };
 
@@ -3014,6 +3027,231 @@ async fn task_ntp_sync(&self, task_type: u64) -> Result<(), String> {
     Ok(())
 }
 
+async fn task_antivirus_engine_upgrade(&self, task_type: u64) -> Result<(), String> {
+
+    self.report_task_completion(task_type).await
+        .map_err(|e| e.to_string())?;
+
+    let download_api = self.api_interface.get("antiEngine_upgrade")
+        .ok_or("URL for antiEngine_upgrade not found".to_string())?;
+    let url = format!("{}/{}", self.base_url, download_api);
+    let token = self.get_token();
+    let token_str = token.as_ref().map(|s| s.as_str());
+
+    let response = self.net_client
+        .post_data_async(&url, "", Duration::from_secs(30), token_str)
+        .await
+        .map_err(|e| format!("获取杀毒引擎升级信息失败: {}", e))?;
+
+    let parsed: Value = serde_json::from_str(&response)
+        .map_err(|e| format!("解析杀毒引擎升级信息失败: {}", e))?;
+    if parsed["code"] != "000000" {
+        return Err(format!("API error: {}", parsed["msg"].as_str().unwrap_or("Unknown error")));
+    }
+
+    let data = parsed["data"].as_object().ok_or("Missing 'data' object in response")?;
+    let download_link = data.get("download").and_then(|v| v.as_str())
+        .ok_or("Missing 'download' url in antiEngine upgrade response")?;
+    let ver = data.get("ver").and_then(|v| v.as_str()).unwrap_or("");
+    let hash = data.get("hash").and_then(|v| v.as_str()).unwrap_or("");
+    let size = data.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
+    let batch_id = data.get("batchId").and_then(|v| v.as_u64()).unwrap_or(1);
+    let task_id = data.get("taskId").and_then(|v| v.as_u64()).unwrap_or(28);
+    log_info!("[antiEngine_upgrade] 版本: {}, 大小: {}, hash: {}, batchId: {}, taskId: {}, 下载地址: {}", ver, size, hash, batch_id, task_id, download_link);
+
+    // 下载升级 zip（与 task_update 一致，download 链接可能无需 token）
+    let zip_bytes = self.net_client
+        .download_file_async(download_link, Duration::from_secs(600), None)
+        .await
+        .map_err(|e| format!("下载杀毒引擎升级包失败: {}", e))?;
+    if size > 0 && zip_bytes.len() as u64 != size {
+        log_warn!(
+            "[antiEngine_upgrade] 升级包大小与服务器不一致: 实际 {} bytes, 预期 {} bytes",
+            zip_bytes.len(), size
+        );
+    }
+
+    self.apply_antivirus_engine_upgrade(&zip_bytes, batch_id, task_id, true).await?;
+    log_info!("🚀 task_antivirus_engine_upgrade 任务执行完毕 (ver={})", ver);
+    Ok(())
+}
+
+/// 解压并应用杀毒引擎升级包（服务器下载与本地测试共用）
+/// report_progress=true 时上报 /v1/antiEngine/progress，本地测试传 false
+async fn apply_antivirus_engine_upgrade(
+    &self,
+    zip_bytes: &[u8],
+    batch_id: u64,
+    task_id: u64,
+    report_progress: bool,
+) -> Result<(), String> {
+    // /v1/auth 上报引擎状态：3=升级中，成功恢复 0（按服务实际状态判定），失败置 4
+    set_antivirus_engine_upgrade_status(3);
+    let result = self.apply_antivirus_engine_upgrade_inner(zip_bytes, batch_id, task_id, report_progress).await;
+    match &result {
+        Ok(()) => set_antivirus_engine_upgrade_status(0),
+        Err(e) => {
+            log_error!("[antiEngine_upgrade] 升级失败: {}", e);
+            set_antivirus_engine_upgrade_status(4);
+        }
+    }
+    result
+}
+
+async fn apply_antivirus_engine_upgrade_inner(
+    &self,
+    zip_bytes: &[u8],
+    batch_id: u64,
+    task_id: u64,
+    report_progress: bool,
+) -> Result<(), String> {
+    let temp_dir = "/tmp/osec_antivirus_upgrade";
+    let _ = fs::remove_dir_all(temp_dir);
+    fs::create_dir_all(temp_dir).map_err(|e| format!("创建临时目录失败: {}", e))?;
+    ZipArchive::new(Cursor::new(&zip_bytes))
+        .and_then(|mut archive| archive.extract(temp_dir))
+        .map_err(|e| format!("解压杀毒引擎升级包失败: {}", e))?;
+    log_info!("[antiEngine_upgrade] ✅ 升级包已解压到: {}", temp_dir);
+
+    // 按 upgrade.conf（支持通配符）解析要执行的升级脚本；无 conf 时退回匹配 ccw-installer-vigilixav-*.sh
+    let conf_path = format!("{}/upgrade.conf", temp_dir);
+    let scripts: Vec<PathBuf> = if Path::new(&conf_path).exists() {
+        let content = fs::read_to_string(&conf_path)
+            .map_err(|e| format!("读取 upgrade.conf 失败: {}", e))?;
+        let mut matched: Vec<PathBuf> = Vec::new();
+        for line in content.lines().map(|l| l.trim()).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+            for p in resolve_upgrade_conf_line(temp_dir, line) {
+                if !matched.contains(&p) {
+                    matched.push(p);
+                }
+            }
+        }
+        matched
+    } else {
+        let mut found: Vec<PathBuf> = fs::read_dir(temp_dir)
+            .map_err(|e| format!("读取升级目录失败: {}", e))?
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_file()
+                    && p.file_name().and_then(|n| n.to_str())
+                        .map(|n| n.starts_with("ccw-installer-vigilixav-") && n.ends_with(".sh"))
+                        .unwrap_or(false)
+            })
+            .collect();
+        found.sort();
+        found
+    };
+
+    if scripts.is_empty() {
+        let _ = fs::remove_dir_all(temp_dir);
+        return Err("升级包中未找到 ccw-installer-vigilixav-*.sh 升级脚本".to_string());
+    }
+    log_info!("[antiEngine_upgrade] 找到升级脚本: {:?}", scripts);
+
+    // 麒麟系统：升级前保存安全功能状态并关闭自保，后续 MagicArmor_0 启动时恢复
+    kysec_save_and_disable().await;
+
+    let mut last_err: Option<String> = None;
+    for script in &scripts {
+        let _ = fs::set_permissions(script, Permissions::from_mode(0o755));
+        log_info!("[antiEngine_upgrade] 开始执行: {:?} --upgrade", script.file_name());
+        match Command::new("/bin/bash")
+            .arg(script)
+            .arg("--upgrade")
+            .status()
+            .await
+        {
+            Ok(status) if status.success() => {
+                log_info!("[antiEngine_upgrade] ✅ {:?} 执行成功", script.file_name());
+            }
+            Ok(status) => {
+                let msg = format!("{:?} 执行失败，退出码: {:?}", script.file_name(), status.code());
+                log_error!("[antiEngine_upgrade] {}", msg);
+                last_err = Some(msg);
+            }
+            Err(e) => {
+                let msg = format!("{:?} 启动失败: {}", script.file_name(), e);
+                log_error!("[antiEngine_upgrade] {}", msg);
+                last_err = Some(msg);
+            }
+        }
+    }
+
+    let _ = fs::remove_dir_all(temp_dir);
+    if let Some(err) = last_err {
+        return Err(err);
+    }
+
+    // 通知 agent_manager 重启 osec.service，由 MagicArmor_0 启动时恢复 KYSEC 自保
+    if let Err(e) = send_command_to_agent("restart_osec").await {
+        log_error!("[antiEngine_upgrade] 通知 agent_manager 重启 osec.service 失败: {}", e);
+        return Err(format!("重启 osec.service 失败: {}", e));
+    }
+
+    // 服务器触发时上报引擎升级完成；本地测试不上报
+    if report_progress {
+        let progress_body = json!({
+            "batchId": batch_id,
+            "status": 2,
+            "taskId": task_id,
+        }).to_string();
+        let token = self.get_token();
+        let token_str = token.as_ref().map(|s| s.as_str());
+        match self.full_url("antiEngine_progress") {
+            Ok(progress_url) => {
+                match self.net_client
+                    .post_data_async(&progress_url, &progress_body, Duration::from_secs(30), token_str)
+                    .await
+                {
+                    Ok(resp) => log_info!("[antiEngine_upgrade] ✅ 已上报升级进度: {} => {}", progress_body, resp),
+                    Err(e) => log_error!("[antiEngine_upgrade] 上报升级进度失败: {}", e),
+                }
+            }
+            Err(e) => log_error!("[antiEngine_upgrade] 获取 antiEngine_progress URL 失败: {}", e),
+        }
+    }
+
+    Ok(())
+}
+
+/// 本地杀毒引擎升级（测试用，对应 gRPC TriggerLocalAntivirusEngineUpgrade）。
+/// `zip_path`: Some("/path/to/ccw-linux-vigilixav-*.zip") 指定本地包；
+/// None 则自动扫描 /opt/osec/upgrade/ 下含 vigilixav 的 .zip。
+/// 跳过服务器下载与进度上报，其余流程与 task_antivirus_engine_upgrade 一致。
+pub async fn task_antivirus_engine_upgrade_from_local(&self, zip_path: Option<String>) -> Result<(), String> {
+    let (zip_bytes, alias) = match zip_path {
+        Some(ref path) => {
+            log_info!("[本地引擎升级] 使用指定升级包: {}", path);
+            if !Path::new(path).exists() {
+                return Err(format!("指定的升级包不存在: {}", path));
+            }
+            let bytes = fs::read(path).map_err(|e| format!("读取升级包失败: {}", e))?;
+            let name = Path::new(path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("antivirus_engine.zip")
+                .to_string();
+            (bytes, name)
+        }
+        None => {
+            const LOCAL_UPGRADE_DIR: &str = "/opt/osec/upgrade";
+            match find_local_antivirus_engine_zip(LOCAL_UPGRADE_DIR) {
+                Some((found_path, zip_name)) => {
+                    log_info!("[本地引擎升级] 在 {} 中发现升级包: {}", LOCAL_UPGRADE_DIR, found_path);
+                    let bytes = fs::read(&found_path).map_err(|e| format!("读取升级包失败: {}", e))?;
+                    (bytes, zip_name)
+                }
+                None => return Err(format!("{} 目录中未找到杀毒引擎升级包 (*vigilixav*.zip)", LOCAL_UPGRADE_DIR)),
+            }
+        }
+    };
+    log_info!("[本地引擎升级] 升级包: {}, 大小: {} bytes", alias, zip_bytes.len());
+
+    self.apply_antivirus_engine_upgrade(&zip_bytes, 1, 28, false).await?;
+    log_info!("🚀 task_antivirus_engine_upgrade_from_local 完成");
+    Ok(())
+}
 async fn sync_time_via_ntp(&self, ntp_server: &str) -> Result<(), String> {
     let target = if ntp_server.contains(':') {
         ntp_server.to_string()
@@ -3796,6 +4034,30 @@ pub async fn replace_binary_with_arch_check(temp_dir: &str) -> Result<(), String
     log_info!("    路径: {}", target_path);
 
     Ok(())
+}
+
+/// 扫描本地目录，返回第一个名字含 vigilixav 的 .zip 文件 (完整路径, 文件名)。
+/// 供 task_antivirus_engine_upgrade_from_local() 自动扫描 /opt/osec/upgrade/ 时使用，
+/// 避免误选完整 agent 升级包。
+fn find_local_antivirus_engine_zip(dir: &str) -> Option<(String, String)> {
+    let d = Path::new(dir);
+    if !d.exists() || !d.is_dir() {
+        log_info!("[本地引擎升级] 目录不存在: {}", dir);
+        return None;
+    }
+    let mut entries: Vec<_> = fs::read_dir(d).ok()?.flatten().collect();
+    entries.sort_by_key(|e| e.path());
+    for entry in entries {
+        let path = entry.path();
+        if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+            let lower = name.to_lowercase();
+            if lower.ends_with(".zip") && lower.contains("vigilixav") {
+                log_info!("[本地引擎升级] 找到升级包: {}", path.display());
+                return Some((path.to_string_lossy().to_string(), name.to_string()));
+            }
+        }
+    }
+    None
 }
 
 /// 扫描本地目录，返回第一个找到的 .zip 文件 (完整路径, 文件名)。

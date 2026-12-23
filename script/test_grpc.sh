@@ -3,7 +3,7 @@
 # gRPC 接口测试脚本 — 可手动选择要测试的接口
 # 用法:
 #   ./test_grpc.sh              # 交互式菜单选择
-#   ./test_grpc.sh <编号>        # 直接测试指定接口 (1-34, 35/bpf, s1-s9, vf, vr)
+#   ./test_grpc.sh <编号>        # 直接测试指定接口 (1-34, 35/bpf, s1-s9, vf, vr, w1-w18)
 #   ./test_grpc.sh bpf           # 查看 BPF 层真实策略（全部 5 类）
 #   ./test_grpc.sh bpf <分类>    # 分类查看: switch|proc|file|extort|net|list|stats
 #   ./test_grpc.sh all           # 测试全部只读接口 (1-34)
@@ -296,9 +296,14 @@ show_test_help() {
               echo ""
               echo -e "    ${YELLOW}测试模式:${NC} w17        → 验证在线拒绝（固定 test_bak）"
               echo -e "    ${GREEN}执行模式:${NC} w17 {\"backup_id\":\"root_snap_6_20260626_155713\"} → 实际删除指定快照" ;;
+          w18)   echo -e "${CYAN}[w18] TriggerLocalAntivirusEngineUpgrade${NC} — 本地杀毒引擎升级（测试用）"
+              echo "    行为: 仅升级 vigilixav 引擎，跳过服务器下载/进度上报，完成后重启 osec.service"
+              echo "    用法: $0 w18                # 自动扫描 /opt/osec/upgrade/ 下 *vigilixav*.zip"
+              echo "          $0 w18 '{\"zipPath\":\"/path/to/ccw-linux-vigilixav-x86_64-Linux_V1.0.0.zip\"}'"
+              echo "" ;;
 
         *)     echo -e "${RED}未知测试编号: $tid${NC}"
-                echo "有效范围: 1-35, bpf, s1-s9, vf, vr, w1-w17"
+                echo "有效范围: 1-35, bpf, s1-s9, vf, vr, w1-w18"
                echo "输入 ? 查看完整菜单，输入 <编号> ? 查看单项说明" ;;
     esac
     echo ""
@@ -1660,6 +1665,10 @@ test_w17() { grpc_expect_perm_denied "删除备份（在线拒绝）" \
     backup.proto backup.BackupService DeleteBackup \
     '{"backup_id":"test_bak"}'; }
 
+test_w18() { grpc_call "TriggerLocalAntivirusEngineUpgrade(自动扫描 *vigilixav*.zip)" \
+    task_local.proto task_local.LocalTaskService TriggerLocalAntivirusEngineUpgrade \
+    '{"zipPath":""}'; }
+
 # ── 写接口实际执行（离线模式下手动操作）───────────────────────────────
 # 用法: exec_w17 '{"backup_id":"root_snap_6_20260626_155713"}'
 # 菜单用法: w17 {"backup_id":"root_snap_6_20260626_155713"}
@@ -1684,6 +1693,7 @@ _DEF_W14='{"mode": 2}'
 _DEF_W15='{"mode": 2}'
 _DEF_W16='{"zipPath":""}'
 _DEF_W17='{"backup_id":"test_bak"}'
+_DEF_W18='{"zipPath":""}'
 
 exec_w1()  { grpc_call "更新配置"       config.proto         config.ConfigService                UpdateConfig               "${1:-$_DEF_W1}"; }
 exec_w2()  { grpc_call "更新进程策略"    process_policy.proto process_policy.ProcessPolicyService  UpdateProcessPolicy         "${1:-$_DEF_W2}"; }
@@ -1702,6 +1712,7 @@ exec_w14() { grpc_call "进程防护模式"    protection_mode.proto protection_
 exec_w15() { grpc_call "外设防护模式"    protection_mode.proto protection_mode.PeripheralDefenseService UpdatePeripheralDefenseMode "${1:-$_DEF_W15}"; }
 exec_w16() { grpc_call "触发本地升级"     task_local.proto      task_local.LocalTaskService          TriggerLocalUpdate          "${1:-$_DEF_W16}"; }
 exec_w17() { grpc_call "删除备份"       backup.proto          backup.BackupService                 DeleteBackup                "${1:-$_DEF_W17}"; }
+exec_w18() { grpc_call "触发本地杀毒引擎升级" task_local.proto  task_local.LocalTaskService          TriggerLocalAntivirusEngineUpgrade "${1:-$_DEF_W18}"; }
 
 # ── 菜单 ───────────────────────────────────────────────────────────────
 
@@ -1744,6 +1755,7 @@ show_menu() {
     echo -e "${CYAN}║${NC}  w11) UpdateVirtualPort w12) UpdateDirPolicy                ${CYAN}║${NC}"
     echo -e "${CYAN}║${NC}  w13) UpdateExtortPolicy w14) ProcessDefenseMode            ${CYAN}║${NC}"
         echo -e "${CYAN}║${NC}  w15) PeripheralDefenseMode  w16) TriggerLocalUpdate  w17) DeleteBackup                ${CYAN}║${NC}"
+        echo -e "${CYAN}║${NC}  w18) TriggerLocalAntivirusEngineUpgrade (本地杀毒引擎升级)                           ${CYAN}║${NC}"
     echo -e "${CYAN}║${NC}                                                               ${CYAN}║${NC}"
     echo -e "${CYAN}║${NC}  ${GREEN}wN {json} 离线时实际执行写操作${NC}                                ${CYAN}║${NC}"
     echo -e "${CYAN}║${NC}  例: w17 {\"backup_id\":\"snap_name\"}  → 实际删除快照           ${CYAN}║${NC}"
@@ -1908,7 +1920,7 @@ case "${1:-menu}" in
                 w1)  test_w1  ;; w2)  test_w2  ;; w3)  test_w3  ;; w4)  test_w4  ;;
                 w5)  test_w5  ;; w6)  test_w6  ;; w7)  test_w7  ;; w8)  test_w8  ;;
                 w9)  test_w9  ;; w10) test_w10 ;; w11) test_w11 ;; w12) test_w12 ;;
-                w13) test_w13 ;; w14) test_w14 ;; w15) test_w15 ;; w16) test_w16 ;; w17) test_w17 ;;
+                w13) test_w13 ;; w14) test_w14 ;; w15) test_w15 ;; w16) test_w16 ;; w17) test_w17 ;; w18) test_w18 ;;
                 all)
                     echo -e "\n${GREEN}── 测试全部只读接口 (1-34) ──${NC}"
                     run_all_readonly
@@ -1993,13 +2005,14 @@ case "${1:-menu}" in
                     echo "  w11) UpdateVirtualPort  w12) UpdateDirPolicy"
                     echo "  w13) UpdateExtortPolicy w14) ProcessDefenseMode"
                     echo "  w15) PeripheralDefenseMode  w16) TriggerLocalUpdate  w17) DeleteBackup"
+                    echo "  w18) TriggerLocalAntivirusEngineUpgrade (本地杀毒引擎升级)"
                     echo ""
                     echo -e "${CYAN}── 快捷命令 ──${NC}"
                     echo "  all    测试全部只读 (1-34)"
                     echo "  bpf <分类>  分类查看 BPF 层真实策略 (需 root)"
                     echo "    分类: switch 开关/状态  proc 进程  file 文件/自保护"
                     echo "          extort 勒索  net 网络  list 仅列 map 概要  stats FIB 计数"
-                    echo "  write  测试全部写 (w1-w17, 需离线模式)"
+                    echo "  write  测试全部写 (w1-w18, 需离线模式)"
                     echo "  stream 测试全部流式 (17, 18, s1-s6, vf, vr)"
                     echo "  full   测试全部 (读写+流)"
                     echo "  listen [秒]  监听告警流"
@@ -2025,7 +2038,7 @@ case "${1:-menu}" in
                     check_online_status
                     case $? in
                         0) echo -e "当前状态: ${GREEN}在线${NC} (写操作应被拒绝)" ;;
-                        1) echo -e "当前状态: ${RED}离线${NC} (写操作允许通过, w1-w17 测试将失败)" ;;
+                        1) echo -e "当前状态: ${RED}离线${NC} (写操作允许通过, w1-w18 测试将失败)" ;;
                         2) echo -e "当前状态: ${YELLOW}无法判断${NC} (连接失败或状态未知)" ;;
                     esac
                     ;;
@@ -2057,7 +2070,7 @@ case "${1:-menu}" in
     full)
         check_online_status
         if [ $? -ne 0 ]; then
-            echo -e "${YELLOW}⚠ 当前离线模式，w1-w17 写接口测试可能失败（非 PERMISSION_DENIED 错误）${NC}"
+            echo -e "${YELLOW}⚠ 当前离线模式，w1-w18 写接口测试可能失败（非 PERMISSION_DENIED 错误）${NC}"
         fi
         run_all_readonly
         run_all_stream
@@ -2086,7 +2099,7 @@ case "${1:-menu}" in
         echo "    bpf <分类>     分类查看: switch|proc|file|extort|net|list|stats"
         echo "    vf, vr          病毒扫描完整流程 / 递归完整性"
         echo "    03b,14b/14c/14d,23b  filter_status 过滤测试"
-        echo "    w1-w17          测试指定写接口"
+        echo "    w1-w18          测试指定写接口"
         echo "    all/write/stream/full  批量测试"
         echo "    stat            快速查看 Agent 在线状态"
         echo "    listen [秒]     监听告警流"
@@ -2112,14 +2125,14 @@ case "${1:-menu}" in
         echo "  $0 bpf list      只列相关 BPF map 概要，不 dump 内容"
         echo "  $0 bpf stats     查看 debug_stats（含 FIB 失败/成功计数）"
         echo "  $0 all           测试全部只读接口 (1-34)"
-        echo "  $0 write         测试全部写接口 (w1-w17)"
+        echo "  $0 write         测试全部写接口 (w1-w18)"
         echo "  $0 stream        测试流式接口 (17, 18, s1-s6, vf, vr)"
         echo "  $0 full          测试全部接口（读写+流）"
         echo "  $0 listen [秒]   监听告警流（默认300秒）"
         echo "  $0 stop [口令]   通过 gRPC 让 MagicArmor_0 正常退出"
         echo ""
         echo "── 写接口说明 ──"
-        echo "  w1-w17 测试仅在 Agent ${RED}在线${NC}时验证 PERMISSION_DENIED 拒绝。"
+        echo "  w1-w18 测试仅在 Agent ${RED}在线${NC}时验证 PERMISSION_DENIED 拒绝（w16/w18 例外，直接触发本地升级）。"
         echo "  若 Agent 当前离线，写操作会通过 require_offline 检查，实际执行时"
         echo "  可能因参数无效/资源不存在等原因返回其他错误（非 PERMISSION_DENIED）。"
         echo "  使用 'stat' 命令或测试编号 1 查看当前在线状态。"
@@ -2163,7 +2176,7 @@ case "${1:-menu}" in
 
     *)
         arg="$1"
-        if [[ "$arg" =~ ^w[1-9]$|^w1[0-7]$ ]]; then
+        if [[ "$arg" =~ ^w[1-9]$|^w1[0-8]$ ]]; then
             if [ $# -ge 2 ]; then
                 json="$2"
                 shift 2
@@ -2176,7 +2189,7 @@ case "${1:-menu}" in
             "test_$(printf '%02d' "$arg")"
         else
             echo "无效参数: $1"
-            echo "用法: $0 [?|help|all|write|stream|full|listen|<1-35>|bpf|bpf <分类>|s1-s9|vf|vr|w1-w17|menu]"
+            echo "用法: $0 [?|help|all|write|stream|full|listen|<1-35>|bpf|bpf <分类>|s1-s9|vf|vr|w1-w18|menu]"
             echo "试试: $0 ?  查看完整帮助"
             exit 1
         fi

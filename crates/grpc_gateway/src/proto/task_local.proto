@@ -6,6 +6,7 @@ import "common.proto";
 service LocalTaskService {
     rpc SubmitTask(SubmitTaskRequest) returns (SubmitTaskResponse);
     rpc TriggerLocalUpdate(TriggerLocalUpdateRequest) returns (TriggerLocalUpdateResponse);
+    rpc TriggerLocalAntivirusEngineUpgrade(TriggerLocalUpdateRequest) returns (TriggerLocalUpdateResponse);
 }
 
 // 对应 HTTP: {"code":"000000", "data":{"tasklist":[6,19,33,4]}}

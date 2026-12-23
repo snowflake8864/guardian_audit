@@ -95,6 +95,26 @@ pub fn submit_local_upgrade(zip_path: String) -> bool {
 }
 
 // ============================================================================
+// Local antivirus engine upgrade submission (gRPC → task_fetcher)
+// 对应 TriggerLocalAntivirusEngineUpgrade RPC：仅升级 vigilixav 引擎，跳过服务器下载
+// ============================================================================
+
+pub static LOCAL_ANTIVIRUS_UPGRADE_TX: OnceLock<mpsc::UnboundedSender<String>> = OnceLock::new();
+
+pub fn init_local_antivirus_upgrade_rx() -> mpsc::UnboundedReceiver<String> {
+    let (tx, rx) = mpsc::unbounded_channel();
+    LOCAL_ANTIVIRUS_UPGRADE_TX.set(tx).ok();
+    rx
+}
+
+pub fn submit_local_antivirus_upgrade(zip_path: String) -> bool {
+    match LOCAL_ANTIVIRUS_UPGRADE_TX.get() {
+        Some(tx) => tx.send(zip_path).is_ok(),
+        None => false,
+    }
+}
+
+// ============================================================================
 // DirPolicy / ExtortPolicy caches (populated by task_fetcher, read by gRPC)
 // ============================================================================
 

@@ -22,6 +22,17 @@ pub static ADMISSION_NETWORK_ANOMALY: AtomicBool = AtomicBool::new(false);
 /// 连续失败计数器，由 set_online / set_offline 管理
 static CONSECUTIVE_FAILURES: AtomicU32 = AtomicU32::new(0);
 
+/// 杀毒引擎升级状态：0=无升级（由服务实际状态判定），3=升级中，4=升级失败
+static ANTIVIRUS_ENGINE_UPGRADE_STATUS: AtomicU8 = AtomicU8::new(0);
+
+pub fn set_antivirus_engine_upgrade_status(status: u8) {
+    ANTIVIRUS_ENGINE_UPGRADE_STATUS.store(status, Ordering::Relaxed);
+}
+
+pub fn get_antivirus_engine_upgrade_status() -> u8 {
+    ANTIVIRUS_ENGINE_UPGRADE_STATUS.load(Ordering::Relaxed)
+}
+
 /// Set agent to Online mode (server connected).
 /// 重置连续失败计数和网络异常标记。
 pub fn set_online() {

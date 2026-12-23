@@ -70,4 +70,32 @@ impl LocalTaskService for LocalTaskServiceImpl {
             }))
         }
     }
+
+    async fn trigger_local_antivirus_engine_upgrade(
+        &self,
+        request: Request<TriggerLocalUpdateRequest>,
+    ) -> Result<Response<TriggerLocalUpdateResponse>, Status> {
+        // 本地杀毒引擎升级测试用，不检查离线状态，也不请求服务器
+        let req = request.into_inner();
+        let zip_path = req.zip_path;
+
+        let desc = if zip_path.is_empty() {
+            "自动扫描 /opt/osec/upgrade/ 下 *vigilixav*.zip".to_string()
+        } else {
+            format!("指定路径: {}", zip_path)
+        };
+        log::info!("[gRPC] TriggerLocalAntivirusEngineUpgrade: {}", desc);
+
+        if grpc_gateway::notify::submit_local_antivirus_upgrade(zip_path) {
+            Ok(Response::new(TriggerLocalUpdateResponse {
+                success: true,
+                message: format!("本地杀毒引擎升级已触发 ({})", desc),
+            }))
+        } else {
+            Ok(Response::new(TriggerLocalUpdateResponse {
+                success: false,
+                message: "杀毒引擎升级通道未就绪（Agent 未完全启动）".into(),
+            }))
+        }
+    }
 }

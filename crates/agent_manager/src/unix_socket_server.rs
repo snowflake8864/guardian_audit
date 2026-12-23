@@ -38,6 +38,7 @@ async fn handle_client(
     match line.trim() {
         "update" => cmd_tx.send(AgentCommand::Update).await?,
         "uninstall" => cmd_tx.send(AgentCommand::Uninstall).await?,
+        "restart_osec" => cmd_tx.send(AgentCommand::RestartOsec).await?,
         other => cmd_tx.send(AgentCommand::Unknown(other.to_string())).await?,
     }
 

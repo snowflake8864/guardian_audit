@@ -10,9 +10,9 @@ echo "Start packaging osec..."
 #   3 = loongarch64  例: 1.1.1332
 #   4 = mips64el     例: 1.1.1432
 #x86_64
-#VERSION="1.1.1136"
+VERSION="1.1.1139"
 #aarch64
-VERSION="1.1.1238"
+#VERSION="1.1.1239"
 #loongarch64
 #VERSION="1.1.1338"
 #mips64el

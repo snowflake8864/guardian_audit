@@ -10,7 +10,7 @@ use std::fs;
 use chrono::Utc;
 use logging::{log_info, log_error};
 use config::net_info::NETINFO_CONFIG;
-use grpc_gateway::agent_mode::set_online;
+use grpc_gateway::agent_mode::{set_online, get_antivirus_engine_upgrade_status};
 use agent_local_svc::{set_offline_and_check_admission, update_token, clear_local_process_policy};
 #[derive(Deserialize)]
 #[allow(dead_code)]
@@ -45,6 +45,36 @@ pub struct BaseOnline {
     pub host_name: String,
     pub mod_ver: String,
     pub arch_type: u8,
+    pub antivirus_engine_ver: String,
+    pub antivirus_engine_type: u8,
+    pub antivirus_engine_status: u8,
+}
+
+/// 读取 /opt/vigilixav/etc/version.info 中的引擎版本，最长 32 字符；未安装返回空字符串
+fn get_antivirus_engine_ver() -> String {
+    const VERSION_INFO: &str = "/opt/vigilixav/etc/version.info";
+    let content = match fs::read_to_string(VERSION_INFO) {
+        Ok(c) => c,
+        Err(_) => return String::new(),
+    };
+    for line in content.lines() {
+        let line = line.trim();
+        if let Some(rest) = line.strip_prefix("引擎版本:").or_else(|| line.strip_prefix("引擎版本：")) {
+            let ver = rest.trim();
+            return ver.chars().take(32).collect();
+        }
+    }
+    String::new()
+}
+
+/// 引擎运行状态：1 运行中（默认）、2 运行异常、3 升级中、4 升级失败
+/// 无升级动作时默认上报 1；升级期间由全局状态置 3（升级中）/4（升级失败）。
+fn get_antivirus_engine_status() -> u8 {
+    let upgrade_status = get_antivirus_engine_upgrade_status();
+    if upgrade_status == 3 || upgrade_status == 4 {
+        return upgrade_status;
+    }
+    1
 }
 fn get_os_start_time() -> String {
     if let Ok(content) = fs::read_to_string("/proc/uptime") {
@@ -94,7 +124,10 @@ impl BaseOnline {
             asstarttime,
             osstarttime,
             mod_ver: cfg.mod_ver.clone(),
-            arch_type,            
+            arch_type,
+            antivirus_engine_ver: get_antivirus_engine_ver(),
+            antivirus_engine_type: 1, // 1 = 病毒查杀引擎
+            antivirus_engine_status: get_antivirus_engine_status(),
         }
     }
 
